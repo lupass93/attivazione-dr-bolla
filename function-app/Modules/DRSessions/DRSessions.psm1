@@ -45,6 +45,8 @@ function New-DRStorageClient {
     Assert-DRPrivateEndpoint ([uri]$queueEndpoint)
     Disable-AzContextAutosave -Scope Process | Out-Null
     $profile = (Invoke-DRAzureOperation -Operation 'Connect-AzAccount' -Plane Identity `
+        -TechnicalAction 'Azure PowerShell - Connect-AzAccount (Managed Identity per Azure Storage)' `
+        -Messages (New-DRAuditActionMessages 'effettuare' 'effettuato' 'l''accesso ad Azure con la Managed Identity autorizzata a usare Blob Storage e Queue Storage.') `
         -ResourceId "/subscriptions/$env:HOSTING_SUBSCRIPTION_ID" -IdentityClientId $env:SOURCE_IDENTITY_CLIENT_ID `
         -ScriptBlock {
             Connect-AzAccount -Identity -AccountId $env:SOURCE_IDENTITY_CLIENT_ID `
@@ -63,11 +65,19 @@ function New-DRStorageClient {
 
 function Invoke-DRStorageRequest {
     param(
-        [hashtable]$Client, [string]$Method, [string]$Uri,
+        [hashtable]$Client, [ValidateSet('GET', 'PUT', 'POST')][string]$Method, [string]$Uri,
+        [Parameter(Mandatory)][hashtable]$Messages,
         [hashtable]$Headers = @{}, [AllowNull()][string]$Body,
         [string]$ContentType = 'application/json', [int[]]$AllowedStatus = @(200)
     )
+    $technicalAction = switch ($Method) {
+        'GET' { 'Azure Blob Storage - Get Blob (HTTP GET)' }
+        'PUT' { 'Azure Blob Storage - Put Blob (HTTP PUT)' }
+        'POST' { 'Azure Queue Storage - Put Message (HTTP POST)' }
+    }
     $access = Invoke-DRAzureOperation -Operation 'Get-AzAccessToken (Storage)' -Plane Identity `
+        -TechnicalAction 'Azure PowerShell - Get-AzAccessToken (token per Azure Storage)' `
+        -Messages (New-DRAuditActionMessages 'ottenere' 'ottenuto' 'il token necessario per autorizzare la richiesta ad Azure Storage.') `
         -ResourceId 'https://storage.azure.com/' -Profile $Client.Profile -IdentityClientId $env:SOURCE_IDENTITY_CLIENT_ID -ScriptBlock {
             Get-AzAccessToken -ResourceUrl 'https://storage.azure.com/' -DefaultProfile $Client.Profile -ErrorAction Stop
         }
@@ -92,17 +102,13 @@ function Invoke-DRStorageRequest {
         if ($Client.ContainsKey('ResourceId') -and $Client.ResourceId -match '^/subscriptions/([^/]+)/resourceGroups/([^/]+)/providers/Microsoft.Storage/storageAccounts/[^/]+$') {
             $subscriptionId = $Matches[1]; $resourceGroup = $Matches[2]
         }
-        return Invoke-DRAzureOperation -Operation "Storage $Method" -Plane Data -ResourceId $Uri `
-            -Profile $Client.Profile -IdentityClientId $env:SOURCE_IDENTITY_CLIENT_ID `
+        return Invoke-DRAzureOperation -Operation "Storage $Method" -Plane Data -ResourceId $Uri -StorageHttpResponse `
+            -Messages $Messages -TechnicalAction $technicalAction -Profile $Client.Profile -IdentityClientId $env:SOURCE_IDENTITY_CLIENT_ID `
             -SubscriptionId $subscriptionId -ResourceGroup $resourceGroup -ScriptBlock {
                 $response = Invoke-WebRequest @arguments
                 if ([int]$response.StatusCode -notin $AllowedStatus) {
                     throw "Storage $Method failed with HTTP $([int]$response.StatusCode), code '$($response.Headers['x-ms-error-code'])'. Request ID: $($response.Headers['x-ms-request-id'])."
                 }
-                Write-DRAuditEvent -Operation "Storage $Method response" -Plane Data -ResourceId $Uri `
-                    -SubscriptionId $subscriptionId -ResourceGroup $resourceGroup -IdentityClientId $env:SOURCE_IDENTITY_CLIENT_ID `
-                    -Details @{ httpStatus = [int]$response.StatusCode
-                        requestId = [string]$response.Headers['x-ms-request-id']; errorCode = [string]$response.Headers['x-ms-error-code'] }
                 return $response
             }
     }
@@ -122,13 +128,17 @@ function Save-DRSessionAudit {
         "sessions/$id/$($context.functionName)-$($context.runId).log"
     } else { "requests/$($context.runId).log" }
     $container = [string]($env:LOG_CONTAINER_NAME ?? 'dr-logs')
+    Set-DRAuditContext -VmName '' -Criticita '' -Acronimo '' -Phase '' -Stage ''
+    $messages = New-DRAuditActionMessages 'salvare' 'salvato' 'il file di audit di questa esecuzione per consultazioni successive.'
     try {
         Invoke-DRStorageRequest -Client $Client -Method PUT -Uri (Get-DRBlobUri $Client $container $path) `
+            -Messages $messages `
             -Headers @{ 'x-ms-blob-type' = 'BlockBlob' } -Body ($entries -join "`n") `
             -ContentType 'text/plain; charset=utf-8' -AllowedStatus @(201) | Out-Null
     }
     catch {
-        Write-DRAuditEvent -Operation 'Persist operation audit' -Plane Data -Status Failed `
+        Write-DRAuditEvent -Operation 'Persist operation audit' -Description $messages.Failed -Plane Data -Status Failed `
+            -TechnicalAction 'Azure Blob Storage - salvataggio del file di audit con Put Blob (HTTP PUT)' `
             -ResourceId (Get-DRBlobUri $Client $container $path) -IdentityClientId $env:SOURCE_IDENTITY_CLIENT_ID `
             -ErrorMessage $_.Exception.Message -Details @{ originalOperationOutcomeRetained = $true }
     }
@@ -147,8 +157,11 @@ function Get-DRResponseText {
 }
 
 function Read-DRDocument {
-    param([hashtable]$Client, [string]$Path)
-    $response = Invoke-DRStorageRequest -Client $Client -Method GET `
+    param(
+        [hashtable]$Client, [string]$Path,
+        [hashtable]$Messages = (New-DRAuditActionMessages 'leggere' 'letto' 'un documento salvato per questa sessione.')
+    )
+    $response = Invoke-DRStorageRequest -Client $Client -Method GET -Messages $Messages `
         -Uri (Get-DRBlobUri $Client $Client.Container $Path) -AllowedStatus @(200, 404)
     if ([int]$response.StatusCode -eq 404) { return $null }
     return @{
@@ -158,13 +171,16 @@ function Read-DRDocument {
 }
 
 function Write-DRDocument {
-    param([hashtable]$Client, [string]$Path, [System.Collections.IDictionary]$Value, [string]$ETag, [switch]$CreateOnly)
+    param(
+        [hashtable]$Client, [string]$Path, [System.Collections.IDictionary]$Value, [string]$ETag, [switch]$CreateOnly,
+        [Parameter(Mandatory)][hashtable]$Messages
+    )
     $headers = @{ 'x-ms-blob-type' = 'BlockBlob' }
     if ($CreateOnly) { $headers['If-None-Match'] = '*' }
     elseif ($ETag) { $headers['If-Match'] = $ETag }
     else { throw 'Session writes require create-only or ETag conditions.' }
     $allowed = if ($CreateOnly) { @(201, 409, 412) } else { @(201, 412) }
-    $response = Invoke-DRStorageRequest -Client $Client -Method PUT `
+    $response = Invoke-DRStorageRequest -Client $Client -Method PUT -Messages $Messages `
         -Uri (Get-DRBlobUri $Client $Client.Container $Path) -Headers $headers `
         -Body ($Value | ConvertTo-Json -Depth 30 -Compress) -AllowedStatus $allowed
     if ([int]$response.StatusCode -eq 409) {
@@ -177,7 +193,8 @@ function Write-DRDocument {
 
 function Get-DRSessionState {
     param([hashtable]$Client, [string]$SessionId)
-    return Read-DRDocument $Client "sessions/$SessionId/state.json"
+    return Read-DRDocument $Client "sessions/$SessionId/state.json" `
+        -Messages (New-DRAuditActionMessages 'leggere' 'letto' 'lo stato salvato della sessione per conoscere avanzamento ed esiti.')
 }
 
 function Get-DRPriorityReport {
@@ -234,7 +251,12 @@ function Write-DRSessionState {
     if ($State.schemaVersion -ge 2) {
         foreach ($entry in (Get-DRPriorityReport $State).GetEnumerator()) { $State[$entry.Key] = $entry.Value }
     }
-    return Write-DRDocument $Client "sessions/$SessionId/state.json" $State -ETag $ETag -CreateOnly:$CreateOnly
+    $messages = if ($CreateOnly) {
+        New-DRAuditActionMessages 'registrare' 'registrato' 'lo stato iniziale senza sovrascrivere una sessione esistente.'
+    } else {
+        New-DRAuditActionMessages 'salvare' 'salvato' 'avanzamento ed esiti della sessione con una scrittura condizionale.'
+    }
+    return Write-DRDocument $Client "sessions/$SessionId/state.json" $State -ETag $ETag -CreateOnly:$CreateOnly -Messages $messages
 }
 
 function Update-DRSessionState {
@@ -260,7 +282,10 @@ function Update-DRSessionState {
         }
         $state.updatedAt = [datetime]::UtcNow.ToString('o')
         if (Write-DRSessionState $Client $SessionId $state -ETag $record.ETag) { return $state }
-        Write-Host "Session $SessionId changed concurrently; retrying the conditional state update."
+        if ($attempt -lt 4) {
+            Write-DRAuditEvent -Operation 'Stato della sessione - aggiornamento condizionale con ETag' -Status Retry -Destination TelemetryOnly `
+                -Attempt ($attempt + 1) -Description 'Non ho potuto aggiornare lo stato con la versione che avevo letto. Mi appresto a rileggerlo prima di riprovare.'
+        }
     }
     throw "Session '$SessionId' state remained busy after five conditional writes."
 }
@@ -312,6 +337,7 @@ function Read-DRCsvRequest {
     }
     $container = [string]($env:CSV_CONTAINER_NAME ?? 'dr-configs')
     $response = Invoke-DRStorageRequest -Client $Client -Method GET `
+        -Messages (New-DRAuditActionMessages 'scaricare' 'scaricato' 'il file CSV con l''elenco delle macchine virtuali richieste per il ripristino.') `
         -Uri (Get-DRBlobUri $Client $container $CsvBlobPath) -AllowedStatus @(200, 404)
     if ([int]$response.StatusCode -eq 404) { Stop-DRRequest 404 'The requested CSV blob does not exist.' }
     $content = Get-DRResponseText $response
@@ -370,8 +396,10 @@ function Register-DRSession {
         createdAt = [datetime]::UtcNow.ToString('o'); rows = @($Csv.rows)
         replicationSettings = Get-DRReplicationSettings
     }
-    if (-not (Write-DRDocument $Client "sessions/$SessionId/request.json" $manifest -CreateOnly)) {
-        $existing = Read-DRDocument $Client "sessions/$SessionId/request.json"
+    if (-not (Write-DRDocument $Client "sessions/$SessionId/request.json" $manifest -CreateOnly `
+            -Messages (New-DRAuditActionMessages 'registrare' 'registrato' 'il piano di ripristino ordinato, senza sovrascrivere un piano esistente.'))) {
+        $existing = Read-DRDocument $Client "sessions/$SessionId/request.json" `
+            -Messages (New-DRAuditActionMessages 'leggere' 'letto' 'il piano esistente per verificare che la richiesta ripetuta sia identica.')
         if ($null -eq $existing) { throw 'The existing session manifest could not be read.' }
         if ($existing.Value.csvBlobPath -cne $CsvBlobPath -or $existing.Value.csvSha256 -ne $Csv.csvSha256) {
             Stop-DRRequest 409 'sessionId already belongs to a different CSV request. Use a new client-generated sessionId.'
@@ -403,10 +431,15 @@ function Register-DRSession {
         })
     }
     $created = Write-DRSessionState $Client $SessionId $state -CreateOnly
-    if (-not $created) { Write-Host "Session $SessionId already exists; preserving its stored state." }
+    if (-not $created) {
+        Write-DRAuditEvent -Operation 'Azure Blob Storage - registrazione dello stato senza sovrascrittura (If-None-Match)' `
+            -Description 'Ho mantenuto lo stato della sessione esistente senza sovrascriverlo.' -Destination TelemetryOnly
+    }
     foreach ($row in $manifest.rows) {
         Set-DRAuditContext -VmName $row.SourceVmName -Criticita ([string]$row['Criticita']) -Acronimo ([string]$row['Acronimo'])
         Write-DRAuditEvent -Operation 'Record immutable VM activation plan' -ResourceId ([string]$row['ResourceKey']) `
+            -TechnicalAction 'Piano di ripristino - registrazione della macchina virtuale e della priorita di replica' `
+            -Description 'Ho rilevato questa macchina virtuale nel piano di ripristino salvato. Non ho avviato la replica.' `
             -SubscriptionId $row.SourceSubscription -ResourceGroup $row.SourceResourceGroup -Details @{
                 csvRow = $row['CsvRow']; priority = $row['Priority']; sourceVmName = $row.SourceVmName
                 creationPerformed = $false
@@ -425,6 +458,7 @@ function Submit-DRSession {
     $encoded = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($message))
     try {
         Invoke-DRStorageRequest -Client $Client -Method POST `
+            -Messages (New-DRAuditActionMessages 'inviare' 'inviato' 'la richiesta alla coda di attivazione per la successiva elaborazione.') `
             -Uri "$($Client.QueueEndpoint)/$($Client.QueueName)/messages?messagettl=-1" `
             -ContentType 'application/xml' -Body "<QueueMessage><MessageText>$encoded</MessageText></QueueMessage>" `
             -AllowedStatus @(201) | Out-Null
@@ -432,13 +466,17 @@ function Submit-DRSession {
     catch {
         $submissionError = Protect-DRAuditText $_.Exception.Message
         Write-DRAuditEvent -Operation 'Queue acknowledgement' -Plane Data -Status Failed `
+            -TechnicalAction 'Azure Queue Storage - conferma di accodamento (Put Message, HTTP 201)' `
+            -Description 'Non ho ricevuto conferma che la richiesta sia entrata in coda. Verificare lo stato prima di ritentare con lo stesso sessionId.' `
             -ResourceId "$($Client.QueueEndpoint)/$($Client.QueueName)" -IdentityClientId $env:SOURCE_IDENTITY_CLIENT_ID `
             -ErrorMessage $submissionError -Details @{ sameSessionRetryRequired = $true }
         try {
             Update-DRSessionState $Client $SessionId -Changes @{ submissionError = $submissionError } | Out-Null
         }
         catch {
-            Write-DRAuditEvent -Operation 'Persist queue submission error' -Status Failed -ErrorMessage $_.Exception.Message
+            Write-DRAuditEvent -Operation 'Persist queue submission error' -Status Failed -ErrorMessage $_.Exception.Message `
+                -TechnicalAction 'Stato della sessione - persistenza di submissionError in state.json' `
+                -Description 'Non ho potuto salvare nello stato della sessione la causa del mancato accodamento.'
         }
         Stop-DRRequest 503 'Queue acceptance could not be confirmed. Consult Get-DRStatus and retry the same sessionId; do not generate a replacement ID.'
     }

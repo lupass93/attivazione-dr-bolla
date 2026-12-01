@@ -42,7 +42,8 @@ function Invoke-CopyCase {
     param([string]$Case)
     & $module {
         param($CopyCode, $Case)
-        function Write-Log { param($Message, $Level, $VmName) }
+        Initialize-DRAudit -FunctionName 'Process-DRSession' -SessionId '00000000-0000-0000-0000-000000000099'
+        function Write-Log { param($Message, $Level, $VmName, $Status, $TechnicalAction, $Description) }
         function Upload-StageLog {
             param($VmName, $StageId, $StageDescription, $Failed, $LogStorageAccountName, $LogContainerName, $SessionId)
         }
@@ -50,6 +51,7 @@ function Invoke-CopyCase {
             param($VmName, $VmResourceGroup, $VnetResourceGroup, $VnetName, $SubnetName, $AsgNames,
                 $DesResourceGroup, $LoadBalancerName, $LoadBalancerResourceGroup, $SourcePoolNames, $PoolNameOverride, $DefaultProfile,
                 $AsgReferences, $NsgReferences, $LoadBalancerReferences, $NicResourceGroup)
+            if ($Case -eq 'MissingDesAndPrerequisite') { throw 'Required subnet is missing.' }
             @{ Subnet = $null; AsgIds = @() }
         }
         function Set-SubscriptionContext { param($SubscriptionId, $FriendlyName) }
@@ -58,7 +60,50 @@ function Invoke-CopyCase {
         function Get-AzDiskEncryptionSet {
             [CmdletBinding()]
             param($ResourceGroupName, $Name, $DefaultProfile)
-            $script:TestDes
+            if ($DefaultProfile -eq $script:SourceContext) {
+                if ($ResourceGroupName -ne 'rg-security' -or $Name -ne 'des') { throw 'Unexpected source DES lookup.' }
+                $script:SourceDesReads++
+                if ($Case -eq 'NoSourceIdentity') { $script:SourceDes.Identity.Type = 'SystemAssigned' }
+                if ($Case -eq 'UnversionedSourceKey') { $script:SourceDes.ActiveKey.KeyUrl = 'https://test-vault.vault.azure.net/keys/cmk' }
+                return $script:SourceDes
+            }
+            if ($DefaultProfile -ne $script:TargetContext -or $ResourceGroupName -ne 'rg-security-DR' -or $Name -ne 'des-DR') {
+                throw 'Target DES must be read by exact group and name with the explicit target profile.'
+            }
+            $script:TargetDesReads++
+            switch ($Case) {
+                'TargetDesForbidden' { throw "Access denied.`nErrorCode: AuthorizationFailed`nStatusCode: 403" }
+                'MissingTargetDesGroup' { throw "Group not found.`nErrorCode: ResourceGroupNotFound`nStatusCode: 404" }
+                'UnexpectedNullDes' { return $null }
+                'WrongTargetDesPath' { return $script:SourceDes }
+            }
+            if ($Case -eq 'DesAppearsBeforeCreate' -and $script:TargetDesReads -eq 1) {
+                throw "Disk encryption set not found.`nErrorCode: ResourceNotFound`nStatusCode: 404"
+            }
+            if (-not $script:TestDes) { throw "Disk encryption set not found.`nErrorCode: ResourceNotFound`nStatusCode: 404" }
+            return $script:TestDes
+        }
+        function New-AzDiskEncryptionSetConfig {
+            [CmdletBinding()]
+            param($Location, $IdentityType, $UserAssignedIdentity, $SourceVaultId, $KeyUrl, $EncryptionType, $RotationToLatestKeyVersionEnabled)
+            return $PSBoundParameters
+        }
+        function New-AzDiskEncryptionSet {
+            [CmdletBinding(SupportsShouldProcess)]
+            param($ResourceGroupName, $Name, $InputObject, $DefaultProfile)
+            if ($DefaultProfile -ne $script:TargetContext -or $ResourceGroupName -ne 'rg-security-DR' -or $Name -ne 'des-DR') {
+                throw 'DES creation must use the exact calculated destination and the explicit target profile.'
+            }
+            $script:DesWrites.Add($InputObject)
+            if ($Case -eq 'CreateDesForbidden') { throw "Cannot assign identity.`nErrorCode: LinkedAuthorizationFailed`nStatusCode: 403" }
+            $script:TestDes = [pscustomobject]@{
+                Id = $desReference.Id; Location = $InputObject.Location; ProvisioningState = 'Succeeded'
+                EncryptionType = $InputObject.EncryptionType
+                Identity = [pscustomobject]@{ Type = $InputObject.IdentityType; UserAssignedIdentities = $InputObject.UserAssignedIdentity }
+                ActiveKey = [pscustomobject]@{ KeyUrl = $InputObject.KeyUrl }
+            }
+            if ($Case -eq 'WrongCreatedKey') { $script:TestDes.ActiveKey.KeyUrl += '-other' }
+            return $script:TestDes
         }
         function Get-AzDisk {
             [CmdletBinding()]
@@ -80,7 +125,10 @@ function Invoke-CopyCase {
             [pscustomobject]@{ Name = $DiskName; Id = "/subscriptions/target/resourceGroups/rg-dr/providers/Microsoft.Compute/disks/$DiskName" }
         }
 
-        $script:SourceContext = [pscustomobject]@{ Tenant = [pscustomobject]@{ Id = 'tenant' } }
+        $script:SourceContext = [pscustomobject]@{
+            Tenant = [pscustomobject]@{ Id = 'tenant' }
+            Subscription = [pscustomobject]@{ Id = 'source' }
+        }
         $script:TargetContext = [pscustomobject]@{
             Tenant = [pscustomobject]@{ Id = 'tenant' }
             Subscription = [pscustomobject]@{ Id = 'target'; Name = 'target-DR' }
@@ -88,12 +136,32 @@ function Invoke-CopyCase {
         if ($Case -eq 'DifferentTenant') { $script:TargetContext.Tenant.Id = 'another-tenant' }
         $targetSub = $script:TargetContext.Subscription
         $sourceSub = [pscustomobject]@{ Id = 'source'; TenantId = 'tenant' }
+        $sourceDesId = '/subscriptions/source/resourceGroups/rg-security/providers/Microsoft.Compute/diskEncryptionSets/des'
+        $sourceIdentityId = '/subscriptions/source/resourceGroups/rg-identity/providers/Microsoft.ManagedIdentity/userAssignedIdentities/des-id'
+        $sourceKey = 'https://test-vault.vault.azure.net/keys/cmk/0123456789abcdef0123456789abcdef'
+        $desReference = Resolve-DRResourceReference $sourceDesId 'Microsoft.Compute/diskEncryptionSets' $targetSub.Id '-DR' '-DR'
+        $script:SourceDes = [pscustomobject]@{
+            Id = $sourceDesId; Location = 'italynorth'; ProvisioningState = 'Succeeded'
+            EncryptionType = 'EncryptionAtRestWithCustomerKey'; RotationToLatestKeyVersionEnabled = $true
+            Identity = [pscustomobject]@{ Type = 'UserAssigned'; UserAssignedIdentities = @{ $sourceIdentityId = @{ ClientId = 'not-a-resource-id' } } }
+            ActiveKey = [pscustomobject]@{
+                SourceVault = [pscustomobject]@{ Id = '/subscriptions/source/resourceGroups/rg-security/providers/Microsoft.KeyVault/vaults/test-vault' }
+                KeyUrl = $sourceKey
+            }
+        }
         $script:TestDes = [pscustomobject]@{
-            Id = '/subscriptions/target/resourceGroups/rg-security-DR/providers/Microsoft.Compute/diskEncryptionSets/des-DR'
+            Id = $desReference.Id
             Location = 'italynorth'
             EncryptionType = 'EncryptionAtRestWithCustomerKey'
+            ProvisioningState = 'Succeeded'
         }
         if ($Case -eq 'MissingDesEncryptionType') { $script:TestDes.EncryptionType = '' }
+        if ($Case -eq 'TargetDesNotReady') { $script:TestDes.ProvisioningState = 'Failed' }
+        if ($Case -in @('CreateDes', 'MissingDesPreflight', 'MissingDesAndPrerequisite', 'NoSourceIdentity',
+                'UnversionedSourceKey', 'CreateDesForbidden', 'WrongCreatedKey')) { $script:TestDes = $null }
+        $script:SourceDesReads = 0
+        $script:TargetDesReads = 0
+        $script:DesWrites = [System.Collections.Generic.List[object]]::new()
         $diskInfos = @(
             foreach ($name in @('os', 'data')) {
                 [pscustomobject]@{
@@ -152,7 +220,7 @@ function Invoke-CopyCase {
         $LogStorageAccountName = ''
         $LogContainerName = ''
         $SessionId = '00000000-0000-0000-0000-000000000099'
-        $PreflightOnly = $false
+        $PreflightOnly = $Case -eq 'MissingDesPreflight'
         $srcAsgIds = @()
         $asgReferences = @()
         $nsgReferences = @()
@@ -167,20 +235,28 @@ function Invoke-CopyCase {
         $targetLbRg = 'rg-dr'
         $BackendPoolNameOverride = ''
         $targetDisksByName = @{}
+        $result = @{}
         $failure = $null
-        try { . $CopyCode }
-        catch { $failure = $_.Exception.Message }
+        $operatorLog = (. {
+            try { . $CopyCode }
+            catch { $failure = $_.Exception.Message }
+        } 3>&1 6>&1) -join "`n"
         [pscustomobject]@{
             Error = $failure
             Created = @($script:CreatedDisks)
             Reused = @($summary.DisksReused)
             CreatedSummary = @($summary.DisksCreated)
             TargetCount = if ($null -ne $targetDisksByName) { $targetDisksByName.Count } else { 0 }
+            DesWrites = $script:DesWrites
+            SourceDesReads = $script:SourceDesReads
+            TargetDesReads = $script:TargetDesReads
+            OperatorLog = $operatorLog
+            SourceIdentityId = $sourceIdentityId; SourceKey = $sourceKey
         }
     } $copyCode $Case
 }
 
-foreach ($case in @('Create', 'Reuse', 'Mixed', 'SourcePlatformKey')) {
+foreach ($case in @('Create', 'Reuse', 'Mixed', 'SourcePlatformKey', 'CreateDes', 'DesAppearsBeforeCreate')) {
     $actual = Invoke-CopyCase $case
     if ($actual.Error) { throw "$case failed: $($actual.Error)" }
     $expectedCreated = switch ($case) { 'Reuse' { 0 }; 'Mixed' { 1 }; default { 2 } }
@@ -197,6 +273,57 @@ foreach ($case in @('Create', 'Reuse', 'Mixed', 'SourcePlatformKey')) {
             throw "$case did not preserve the direct source, encryption or disk settings."
         }
     }
+    if ($case -eq 'CreateDes') {
+        if ($actual.DesWrites.Count -ne 1 -or $actual.SourceDesReads -ne 1 -or $actual.TargetDesReads -ne 3) {
+            throw 'An absent DES must be read again before creation and verified afterwards.'
+        }
+        $config = $actual.DesWrites[0]
+        if ($config.IdentityType -ne 'UserAssigned' -or $actual.SourceIdentityId -notin $config.UserAssignedIdentity.Keys -or
+            $config.KeyUrl -cne $actual.SourceKey -or $config.ContainsKey('SourceVaultId') -or -not $config.RotationToLatestKeyVersionEnabled -or
+            $actual.OperatorLog -notmatch '\[Prima di iniziare\].*Mi appresto a creare il Disk Encryption Set.*New-AzDiskEncryptionSet' -or
+            $actual.OperatorLog -notmatch '\[Completata\].*Ho creato il Disk Encryption Set.*New-AzDiskEncryptionSet' -or
+            $actual.OperatorLog -notmatch 'Ho verificato che il nuovo Disk Encryption Set usi la stessa identita') {
+            throw 'Creation must keep the original identity, versioned key and rotation settings, and truthfully log the Azure operation and its result.'
+        }
+    } elseif ($case -eq 'DesAppearsBeforeCreate') {
+        if ($actual.DesWrites.Count -or $actual.OperatorLog -notmatch 'Ho trovato il Disk Encryption Set al secondo controllo') {
+            throw 'A DES found on the recheck must not be overwritten.'
+        }
+    } elseif ($actual.DesWrites.Count -or $actual.SourceDesReads -or $actual.OperatorLog -notmatch 'Ho trovato il Disk Encryption Set.*Lo usero senza modificarlo') {
+        throw 'An existing DES must be reused without write or source DES lookup.'
+    }
+}
+
+$preflight = Invoke-CopyCase 'MissingDesPreflight'
+if ($preflight.Error -or $preflight.DesWrites.Count -or $preflight.Created.Count -or
+    $preflight.OperatorLog -notmatch 'Ho pianificato la creazione in ripristino; non ho ancora creato risorse') {
+    throw 'Preflight must validate a missing DES without creating any Azure resources.'
+}
+
+foreach ($case in @('MissingDesAndPrerequisite', 'NoSourceIdentity', 'UnversionedSourceKey', 'TargetDesForbidden',
+        'MissingTargetDesGroup', 'UnexpectedNullDes', 'WrongTargetDesPath', 'TargetDesNotReady', 'CreateDesForbidden', 'WrongCreatedKey')) {
+    $actual = Invoke-CopyCase $case
+    $expected = switch ($case) {
+        'MissingDesAndPrerequisite' { '*Required subnet is missing*' }
+        'NoSourceIdentity' { '*exactly one user-assigned managed identity*' }
+        'UnversionedSourceKey' { '*no valid versioned Key Vault key URL*' }
+        'TargetDesForbidden' { '*AuthorizationFailed*' }
+        'MissingTargetDesGroup' { '*ResourceGroupNotFound*' }
+        'UnexpectedNullDes' { '*did not report*ResourceNotFound*' }
+        'WrongTargetDesPath' { '*did not return the expected resource*' }
+        'TargetDesNotReady' { '*is not ready*' }
+        'CreateDesForbidden' { '*LinkedAuthorizationFailed*' }
+        'WrongCreatedKey' { '*read-back did not confirm*' }
+    }
+    $expectedWrites = if ($case -in @('CreateDesForbidden', 'WrongCreatedKey')) { 1 } else { 0 }
+    if ($actual.Error -notlike $expected -or $actual.DesWrites.Count -ne $expectedWrites -or $actual.Created.Count) {
+        throw "$case must block disk creation with the original reason and no unintended DES writes. Observed: $($actual.Error)"
+    }
+    if ($case -eq 'CreateDesForbidden' -and ($actual.OperatorLog -notmatch 'Non ho potuto creare il Disk Encryption Set.*New-AzDiskEncryptionSet' -or
+            $actual.OperatorLog -notmatch '(?m)^ErrorCode: LinkedAuthorizationFailed' -or
+            $actual.OperatorLog -match '\[Completata\].*Ho creato il Disk Encryption Set')) {
+        throw 'A failed DES creation must show the exact operation and original failure, never a success message.'
+    }
 }
 
 foreach ($case in @('DifferentTenant', 'DifferentRegion', 'MissingDesEncryptionType', 'LegacySnapshot', 'WrongSource', 'WrongDes', 'WrongEncryption', 'WrongSku', 'WrongZone', 'WrongShares', 'WrongLocation', 'FailedDisk')) {
@@ -211,4 +338,4 @@ foreach ($case in @('DifferentTenant', 'DifferentRegion', 'MissingDesEncryptionT
         throw "$case must reject the unsupported copy before creating disks; observed: $($actual.Error)"
     }
 }
-Write-Host "PASS: 16 direct-disk-copy scenarios and no snapshot commands in $ModulePath; no Azure calls."
+Write-Host "PASS: 29 direct disk-copy and Disk Encryption Set scenarios, with no snapshot commands or Azure calls."

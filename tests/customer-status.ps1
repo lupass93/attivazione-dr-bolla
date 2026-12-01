@@ -59,12 +59,27 @@ try { Get-DRSessionResponse $invalidState | Out-Null }
 catch { $rejected = $_.Exception.Message -like '*invalid priority metadata*' }
 Assert-Test $rejected 'Corrupted metadata must not silently disappear from the four customer buckets.'
 & (Get-Module DRCore) {
+    Initialize-DRAudit -FunctionName 'Process-DRSession' -SessionId 'test-session'
+    Set-DRAuditContext -VmName 'vm-test' -Phase 'Replication' -Stage 'E'
     $script:LogMetadata = @{ SessionId = 'test-session'; Criticita = 'Sistemico (2h)'; Acronimo = 'APP01' }
     $script:LogBuffer = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
-    Write-Log 'Azure stage probe.' -VmName 'vm-test'
+    $operator = (Write-Log 'Azure stage probe.' -VmName 'vm-test' -Status InProgress `
+        -TechnicalAction 'Azure Load Balancer - mapping IP configuration / backend pool' `
+        -Description 'Sto preparando il collegamento al Load Balancer.' 6>&1) -join "`n"
     $line = @($script:LogBuffer)[0]
     if ($line -notlike '*sessionId=test-session*Criticita=Sistemico (2h)*Acronimo=APP01*Azure stage probe*') {
         throw 'Azure stage logs must carry the session, criticality and application acronym.'
+    }
+    if ($operator -notmatch '\[In corso\].*Sto preparando.*Azione tecnica: Azure Load Balancer.*VM: vm-test.*Stage: E' -or
+        $operator.Contains('Azure stage probe.') -or @(Get-DRAuditEntries).Count -ne 0) {
+        throw 'Stage messages must describe actual work in progress without leaking the archived text or adding duplicate audit records.'
+    }
+    $warning = Write-Log 'Manual review is required.' 'WARN' -VmName 'vm-test' -Status Warning `
+        -TechnicalAction 'Interfaccia di rete - confronto degli Application Security Group' `
+        -Description 'Ho rilevato una differenza. Non ho modificato i gruppi di sicurezza.' 3>&1
+    if ($warning -isnot [System.Management.Automation.WarningRecord] -or
+        $warning.Message -notmatch '\[Attenzione\].*Ho rilevato una differenza.*Azione tecnica: Interfaccia di rete') {
+        throw 'An operational warning must reach the warning stream with its technical action and observed result.'
     }
 }
 Write-Host "PASS: $global:TestCount customer JSON contract and Azure metadata checks; no Azure calls."

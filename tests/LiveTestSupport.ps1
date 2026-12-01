@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 $script:LiveRoot = Split-Path $PSScriptRoot -Parent
 $script:LiveChecks = 0
 $script:LivePlatformRetries = 0
+$script:LiveRequestProxy = $null
 
 function Initialize-LiveDRTest {
     param([string]$ConfigurationPath)
@@ -35,6 +36,7 @@ function Invoke-LiveDRRequest {
         Uri = "$script:LiveApi/$Route"; Method = $Method; SkipHttpErrorCheck = $true
         TimeoutSec = 120; ErrorAction = 'Stop'
     }
+    if ($script:LiveRequestProxy) { $parameters.Proxy = $script:LiveRequestProxy }
     if (-not $Unauthenticated) { $parameters.Headers = $script:LiveHeaders }
     if ($PSBoundParameters.ContainsKey('Body')) { $parameters.Body = $Body; $parameters.ContentType = 'application/json' }
     $watch = [System.Diagnostics.Stopwatch]::StartNew()

@@ -37,7 +37,7 @@ Queue privata
   `-> Process-DRSession
         |-- Blob privato: legge la richiesta originale
         |-- Verifica tutti i prerequisiti DR
-        |-- Copia dischi, crea NIC/VM, collega backend pool
+        |-- Riusa o crea il DES, copia dischi, crea NIC/VM, collega backend pool
         `-- Blob privato: aggiorna stato ed esiti per VM
 
 Client -> Get-DRStatus?sessionId=... -> stato di quella sessione
@@ -68,7 +68,7 @@ Le operazioni su VM/dischi/rete usano invece Azure Resource Manager (ARM), il se
 |---|---|
 | Resource Group di hosting, Storage Account StorageV2 e due UAMI nella subscription di hosting; possono essere in gruppi differenti. | Piano Flex Consumption, Function, VNet e subnet distinte per integrazione e Private Endpoint. |
 | Postazione autorizzata con accesso alla rete privata. | Private Endpoint Function/Blob/Queue/Table e zone DNS private. |
-| Nel DR: Resource Group, VNet/subnet, ASG, DES e, se necessari, Load Balancer/backend pool. | Container pacchetto/CSV/log/sessioni, coda di attivazione e coda dei messaggi falliti. |
+| Nel DR: Resource Group, VNet/subnet, ASG e, se necessari, Load Balancer/backend pool. Il DES puo essere predisposto oppure creato dal worker durante la replica. | Container pacchetto/CSV/log/sessioni, coda di attivazione e coda dei messaggi falliti. |
 | Ruoli delle identita e prerequisiti di cifratura. | Application Insights, Log Analytics workspace e diagnostica. |
 
 Application Insights raccoglie telemetria del processo; Log Analytics permette di consultare log e metriche. Il container log conserva i file per stage e la cronologia tecnica delle operazioni, anche quando l'accodamento fallisce. Lo stato della sessione resta separato.
@@ -108,7 +108,19 @@ Il worker risolve la primaria tramite UAMI sorgente e la relativa DR tramite UAM
 
 Per esempio, con `target_resource_group_suffix = "-RECOVERY"` e `target_name_suffix` lasciato a `-DR`, la Function cerca la VM e i dischi in `rg-web-RECOVERY` a partire da `rg-web`, ma continua a cercare la rete e il suo gruppo con `-DR`. I gruppi di destinazione devono gia esistere: questa impostazione non crea o rinomina Resource Group. Si puo attivare l'opzione nel [file di esempio dei valori Terraform](terraform/terraform.tfvars.example).
 
-Un Disk Encryption Set (DES) collega i dischi alla chiave di cifratura. Il parametro facoltativo `target_des_name_suffix` cambia solo il suffisso del nome con cui la Function cerca il DES nella subscription DR. Con `target_des_name_suffix = "-BOLLA"` e `target_name_suffix = "-DR"`, da `des-primario` in `rg-keys` la Function cerca `des-primario-BOLLA` in `rg-keys-DR`. Se omesso, il parametro eredita `target_name_suffix`; con `""` la Function cerca lo stesso nome del sorgente, ma sempre nella subscription DR. Il DES di destinazione deve gia esistere: questa impostazione non crea, rinomina o sposta il DES.
+Un Disk Encryption Set (DES) collega i dischi alla chiave di cifratura. Il parametro facoltativo `target_des_name_suffix` cambia solo il suffisso del nome del DES nella subscription DR. Con `target_des_name_suffix = "-BOLLA"` e `target_name_suffix = "-DR"`, da `des-primario` in `rg-keys` la Function calcola `des-primario-BOLLA` in `rg-keys-DR`. Se omesso, il parametro eredita `target_name_suffix`; con `""` la Function usa lo stesso nome del sorgente, ma sempre nella subscription DR.
+
+Il parametro facoltativo `target_des_rg_suffix` valorizza solo `TARGET_DES_RG_SUFFIX`, il suffisso del Resource Group in cui cercare o creare il DES. Se omesso, eredita `target_name_suffix`; con `""` conserva il nome del gruppo sorgente. Nell'esempio precedente, impostando `target_des_rg_suffix = ""` la Function cerca `des-primario-BOLLA` in `rg-keys`, sempre nella subscription DR. Il nome del DES e gli altri suffissi restano invariati.
+
+### Quando la Function riusa o crea il Disk Encryption Set di ripristino
+
+1. **Cerca il DES nel percorso completo calcolato.** Usa il DES del disco di sistema per il mapping esistente della VM. Se il DES DR e pronto, la Function lo riusa senza cambiarne chiave, identita o configurazione.
+2. **Pianifica la creazione solo se Azure restituisce `ResourceNotFound`.** Legge il DES sorgente con l'identita di lettura. Il DES sorgente deve avere una sola User-Assigned Managed Identity e una chiave attiva con URL versionato. Autorizzazione negata, gruppo mancante o un DES esistente non pronto non vengono interpretati come assenza.
+3. **Crea il DES prima di copiare i dischi, solo dopo il preflight dell'intera sessione.** Verifica nuovamente che il DES sia assente e, se lo e ancora, lo crea con l'identita del DES primario, la stessa chiave e versione, il tipo di cifratura e la regione previsti. Rilegge il DES e verifica identita, chiave e tipo prima di usarlo. Non crea gruppi, chiavi o identita e non modifica il primario.
+
+Il nuovo DES continua a dipendere dal Key Vault del sito primario. Se il vault e in un'altra subscription, [l'operazione Azure usa l'URL versionato senza passare `sourceVault`](https://learn.microsoft.com/en-us/rest/api/compute/disk-encryption-sets/create-or-update#keyfordiskencryptionset). Il vault e il DES devono restare nella stessa regione. Non usare questa configurazione se serve indipendenza dal vault primario.
+
+Non avviare sessioni sovrapposte che possono creare lo stesso DES, ne scritture amministrative concorrenti su quel percorso. [L'operazione Azure sottostante e una create-or-update](https://learn.microsoft.com/en-us/rest/api/compute/disk-encryption-sets/create-or-update). Il secondo controllo protegge da un DES apparso prima della rilettura; non garantisce un'operazione atomica con altri writer. Se la replica fallisce dopo la creazione, il DES resta disponibile per revisione e possibile riuso; non viene eliminato automaticamente.
 
 ### Come vengono mantenute le associazioni di rete e i Resource Group distinti
 
@@ -136,8 +148,8 @@ Un Application Security Group (ASG) raggruppa NIC per l'applicazione delle regol
 4. **Invoke registra il piano immutabile ordinato.** Blob Storage conserva `sessions/<sessionId>/request.json`: righe, posizione originale, priorita, impostazioni di replica, versione del blob e SHA-256, impronta crittografica del CSV. La registrazione e create-only, cioe non sovrascrive una richiesta esistente.
 5. **Invoke registra lo stato iniziale e accoda il riferimento.** Il messaggio contiene soltanto versione del formato e `sessionId`, non un CSV che potrebbe essere modificato successivamente. Il client storage attende esplicitamente HTTP 201 dalla Queue prima di preparare HTTP 202.
 6. **Il worker acquisisce lo stato con una scrittura condizionale.** Blob Storage confronta l'ETag, identificatore della versione del file: soltanto un concorrente puo acquisire quella versione della sessione. Il worker conserva l'identificativo del messaggio proprietario.
-7. **Il worker esegue il preflight di tutte le righe.** Scopre sorgenti e destinazioni, valida la copia diretta e verifica esistenza/accessibilita dei prerequisiti. Se una riga fallisce, registra le non conformita rilevate e non crea workload per nessuna riga.
-8. **Il worker esegue la replica delle VM in sequenza.** Per ogni VM ricontrolla i prerequisiti, copia/riusa i dischi, crea/riusa NIC e VM e collega tutti i backend pool previsti.
+7. **Il worker esegue il preflight di tutte le righe.** Scopre sorgenti e destinazioni, valida la copia diretta e verifica i prerequisiti. Se una riga fallisce, registra le non conformita e non crea DES, dischi, NIC o VM.
+8. **Il worker esegue la replica delle VM in sequenza.** Per ogni VM ricontrolla i prerequisiti, riusa o crea il DES previsto, copia/riusa i dischi, crea/riusa NIC e VM e collega i backend pool previsti.
 9. **Il worker registra ogni esito.** Aggiorna `sessions/<sessionId>/state.json` e i log per stage, identificati dalla stessa sessione e dall'identita completa subscription/gruppo/VM.
 10. **Il client legge Get-DRStatus con lo stesso `sessionId`.** L'API legge lo stato registrato, senza rileggere il CSV attuale e senza cercare il log modificato piu recentemente.
 
@@ -151,9 +163,9 @@ La risposta dello starter non attende preflight o replica. Il worker puo iniziar
 | Resource Group DR di VM, NIC, VNet, ASG, NSG, DES e Load Balancer, ciascuno ricavato dalle proprie relazioni sorgenti. | Creazione rete, routing, DNS del workload e relative regole. |
 | Tutti gli ASG e gli NSG referenziati dalla NIC/subnet sorgenti nei rispettivi gruppi. Un prerequisito richiesto mancante blocca la sessione. | Riconciliazione delle regole di un Network Security Group (NSG), il filtro di traffico Azure, e delle configurazioni esterne. |
 | Tutti i Load Balancer e tutti i backend pool corrispondenti alle configurazioni IP della NIC primaria. | Confronto/riproduzione di frontend, regole e health probe, i controlli di raggiungibilita del servizio. |
-| DES DR, tipo di cifratura supportato, stesso tenant e stessa regione per i dischi. | Preparazione di Key Vault/chiave, autorizzazione dell'identita DES e salute della chiave. |
+| DES DR esistente o dati del DES primario per crearne uno compatibile, tipo di cifratura, stesso tenant e stessa regione per i dischi. | Preparazione di Key Vault/chiave, autorizzazioni per il DES e salute della chiave. |
 
-Il preflight controlla presenza e lettura, **non certifica tutti i permessi di scrittura, la capacita compute o la coerenza delle configurazioni esterne**. Le autorizzazioni restano prerequisiti operativi. Una risorsa eliminata dopo il controllo puo comunque causare un fallimento durante la replica. Solo file di sessione e log vengono scritti durante il preflight; non vengono creati dischi, NIC o VM.
+Il preflight controlla presenza e lettura, **non certifica tutti i permessi di scrittura, la capacita compute o la coerenza delle configurazioni esterne**. Le autorizzazioni restano prerequisiti operativi. Una risorsa eliminata dopo il controllo puo comunque causare un fallimento durante la replica. Solo file di sessione e log vengono scritti durante il preflight; non vengono creati DES, dischi, NIC o VM.
 
 ## Quale contratto espongono Invoke e Get-DRStatus
 
@@ -190,19 +202,25 @@ Gli identificativi delle risorse nei blocchi sono `subscription-del-CSV/resource
 
 Lo stesso report per classi e contenuto nel JSON persistente `sessions/<sessionId>/state.json`, aggiornato con scritture condizionali. Non esiste un secondo file riepilogativo indipendente che potrebbe divergere dall'API. I log testuali degli stage Azure restano nel container log e riportano anche sessione, criticita e acronimo.
 
-### Dove leggere la cronologia tecnica senza cambiare il report cliente
+### Come leggere i log operativi e trovare il dettaglio tecnico
 
 Il modulo condiviso [DRAudit](function-app/Modules/DRAudit/DRAudit.psm1) traccia le operazioni Azure emesse dal codice: autenticazione, letture e scritture di risorse, richieste Blob/Queue e caricamento dei log. I comandi che preparano soltanto oggetti PowerShell locali non sono classificati come scritture Azure.
 
+In `FunctionAppLogs`, ogni messaggio emesso dal codice applicativo usa una descrizione in italiano e in prima persona, seguita da `Azione tecnica:`. Il campo tecnico identifica il comando PowerShell, l'operazione Azure o il passaggio interno di replica; non e una seconda descrizione generica. Il messaggio include il contesto disponibile e la causa originale in caso di errore. I messaggi prodotti dal runtime di Azure Functions, inclusi quelli di avvio e le exception native, mantengono il proprio formato.
+
+Il tempo verbale indica che cosa e confermato al momento dell'emissione: «Mi appresto a» prima di chiamare Azure, «Sto» durante una fase effettivamente in corso, «Ho» dopo la conferma e «Non ho potuto» quando l'azione non si conclude. Una chiamata sincrona non genera un messaggio di avanzamento se il codice non osserva avanzamento. Per esempio, `Get-DRStatus` legge lo stato della sessione con `Get Blob` e salva soltanto il proprio file di audit con `Put Blob`; non avvia repliche. Un documento assente viene indicato come `Risorsa non trovata`; una scrittura condizionale rifiutata da Azure come `Scrittura non applicata`, non come completata.
+
 Ogni azione ha eventi di inizio ed esito con timestamp, operazione, piano Control/Data/Identity, durata, numero del tentativo, identita e identificativo della risorsa. Sessione, VM, criticita, acronimo, fase e stage accompagnano gli eventi quando disponibili. Subscription e gruppo sono registrati per le operazioni con un ambito corrispondente; autenticazione e richieste a livello tenant non inventano un Resource Group. La scoperta conserva configurazioni IP, associazioni di rete, gruppi effettivi, dischi OS/dati, dimensioni, LUN e DES scelto. Non vengono rilevati filesystem o lettere dei volumi interni al sistema operativo.
 
-Nel container `dr-logs`, o suo nome personalizzato, la cronologia e salvata in `sessions/<sessionId>/<nome-funzione>-<runId>.log`. `runId` distingue esecuzioni e retry della stessa sessione. Questi file contengono righe leggibili con il prefisso cliente e, dopo `AUDIT`, un oggetto JSON tecnico. Non sostituiscono i file per stage, ne modificano Invoke/Get-DRStatus o i contatori delle quattro classi.
+Nel container `dr-logs`, o suo nome personalizzato, la cronologia e salvata in `sessions/<sessionId>/<nome-funzione>-<runId>.log`. `runId` distingue esecuzioni e retry della stessa sessione e permette di associare il messaggio operativo al file. Il JSON tecnico non viene piu incollato nel messaggio in telemetria: rimane nei file di audit, con il prefisso cliente, il separatore ` AUDIT `, gli identificatori di operazione esistenti e i campi `technicalAction` e `description`. I log di fase mantengono nomi e formato nell'archivio; i corrispondenti messaggi in telemetria usano il formato per l'operatore. Il contratto Invoke/Get-DRStatus e i contatori delle quattro classi restano invariati.
+
+Quando falliscono il preflight o le repliche, l'exception finale di [Process-DRSession](function-app/Process-DRSession/run.ps1) include gli errori di tutte le VM con esito `FAILED`, associati a nome VM, subscription sorgente e Resource Group. Usa gli stessi messaggi gia esposti da Get-DRStatus e conserva le righe originali, inclusi codice Azure, stato HTTP e identificativo dell'operazione quando disponibili, mantenendo il mascheramento dei segreti. La causa e quindi inclusa nell'exception che il runtime registra in `FunctionAppLogs` e nell'evento audit `Process queued DR session`, non soltanto nello stato persistente. Contratto HTTP, esiti e ordine di esecuzione restano invariati.
 
 L'errore originale di accodamento viene tracciato e conservato anche prima dell'avvio del worker. La risposta HTTP resta il 503 concordato; lo stato interno puo conservare `submissionError` senza aggiungere campi al contratto HTTP. Il client deve consultare lo stato e ritentare con lo stesso `sessionId` e CSV invariato.
 
 `DR_STORAGE_RESOURCE_ID` contiene l'identificativo Azure completo dello Storage Account, necessario per attribuire il suo vero Resource Group alle azioni Data Plane senza nuovi permessi di lettura. Terraform lo imposta dalla risorsa esistente; su hosting gestito diversamente configurarlo nelle impostazioni della Function. Senza questa informazione restano disponibili endpoint, identita e sessione, ma il gruppo storage non viene inventato.
 
-Gli eventi sono emessi anche nella telemetria della Function. Il file host richiede livello Information e disabilita il campionamento applicativo, cioe la selezione di un sottoinsieme dei log. Sono mascherati token, chiavi e query degli URL; non vengono serializzati header di autenticazione, corpi delle richieste o oggetti SDK completi. La scrittura dell'audit stesso viene tracciata in telemetria senza avviare altre scritture ricorsive.
+Il file host richiede livello Information e disabilita il campionamento applicativo, cioe la selezione di un sottoinsieme dei log. Sia nei messaggi operativi sia nell'audit sono mascherati token, chiavi e query degli URL; non vengono serializzati header di autenticazione, corpi delle richieste o oggetti SDK completi. La scrittura dell'audit stesso viene tracciata in telemetria senza avviare altre scritture ricorsive.
 
 Se il salvataggio dei log non riesce, viene emesso un errore diagnostico senza trasformare in successo un'operazione fallita o ripetere una replica gia riuscita. Se anche la telemetria e indisponibile, non e possibile garantire la persistenza: servono storage, permessi, rete e raccolta Azure Monitor corretti. Log e polling generano transazioni e spazio aggiuntivi; la retention Blob resta esterna alla Function.
 
@@ -244,10 +262,10 @@ Role-Based Access Control (RBAC) stabilisce quali operazioni un'identita puo ese
 | Quale identita utilizza il ruolo | Quale ruolo e quale ambito sono necessari |
 |---|---|
 | UAMI sorgente/storage. | Storage Blob Data Owner, Storage Queue Data Contributor e Storage Table Data Contributor sullo Storage Account esistente. Il ruolo Queue e ora obbligatorio per invio, ricezione, cancellazione e poison queue. |
-| UAMI sorgente/storage. | Reader sui gruppi delle VM, NIC, VNet e dischi sorgenti effettivamente letti; Monitoring Metrics Publisher su Application Insights o relativo gruppo. |
+| UAMI sorgente/storage. | Reader sui gruppi delle VM, NIC, VNet e dischi sorgenti effettivamente letti, e sul DES primario se puo servire crearne uno in DR. Monitoring Metrics Publisher su Application Insights o relativo gruppo. |
 | UAMI DR. | Disk Backup Reader sui dischi/gruppi primari: la copia richiede anche `Microsoft.Compute/disks/beginGetAccess/action`, non il solo Reader dell'altra identita. |
-| UAMI DR. | Contributor sui gruppi DR di VM/dischi e NIC. Network Contributor sui gruppi di VNet, ASG, NSG e Load Balancer quando separati, per lettura e associazione delle risorse. Reader sul gruppo DES se non gia incluso. Reader sul solo Load Balancer non concede il collegamento ai backend pool. |
-| Identita del DES, distinta dalle UAMI. | Key Vault Crypto Service Encryption User sulla chiave/vault, oppure permessi equivalenti `get`, `wrapKey`, `unwrapKey`. |
+| UAMI DR. | Contributor sui gruppi DR di VM/dischi e NIC. Network Contributor sui gruppi di VNet, ASG, NSG e Load Balancer quando separati. Il riuso del DES richiede `Microsoft.Compute/diskEncryptionSets/read`; la creazione richiede anche `Microsoft.Compute/diskEncryptionSets/write` nel gruppo DES DR e il ruolo Managed Identity Operator sulla specifica UAMI del DES primario per assegnarla. |
+| UAMI del DES, distinta dalle identita della Function. | Key Vault Crypto Service Encryption User sulla chiave/vault, oppure permessi equivalenti `get`, `wrapKey`, `unwrapKey`. La Function non assegna ruoli e non legge il materiale della chiave. |
 | Operatore Terraform/deployment. | Contributor sul gruppo hosting, lettura e assegnazione delle UAMI, ruoli dati Blob/Queue necessari a creare container/code; ulteriori privilegi solo se deve assegnare ruoli. |
 
 Il vault deve avere soft delete, purge protection, chiave attiva e accesso consentito al servizio di cifratura. Verificare anche Azure Policy, deny assignment e lock: un ruolo non supera questi divieti.
@@ -549,9 +567,13 @@ bash ./tests/bash-deployment.sh
 
 Il runner include [tests/powershell-deployment.ps1](tests/powershell-deployment.ps1): verifica build, pacchetti personalizzati, modalita Terraform precedente e target espliciti con Terraform assente. I controlli locali del deploy simulano Azure e non pubblicano codice. I due script di test possono essere eseguiti singolarmente senza Terraform; il runner completo richiede Terraform soltanto per i test infrastrutturali finali.
 
-Sono incluse anche le regressioni [Load Balancer multipli e gruppi distinti](tests/multiple-load-balancers.ps1), [audit delle operazioni Azure](tests/azure-audit.ps1) e [diagnostica prima del worker](tests/submission-diagnostics.ps1). Verificano associazioni effettive e riuso senza duplicati, errori di autorizzazione non scambiati per risorse assenti, numerazione dei retry, mascheramento dei segreti e 503 compatibile con diagnostica persistente.
+Sono incluse anche le regressioni [Load Balancer multipli e gruppi distinti](tests/multiple-load-balancers.ps1), [audit delle operazioni Azure](tests/azure-audit.ps1) e [diagnostica prima del worker](tests/submission-diagnostics.ps1). Verificano associazioni effettive e riuso senza duplicati, distinzione tra lettura dello stato e salvataggio dell'audit, esiti reali delle chiamate, numerazione dei retry, mascheramento dei segreti e 503 compatibile con diagnostica persistente.
+
+La suite [worker delle sessioni](tests/session-worker.ps1) verifica anche che le exception di preflight e replica contengano gli errori originali multilinea esposti dallo stato, tutti i fallimenti della sessione e il contesto della VM, senza esporre credenziali o interrompere le repliche indipendenti.
 
 Il [collaudo Azure di rete e logging](tests/live-multiple-load-balancers.ps1) e separato dal runner locale. Richiede una configurazione esplicita del laboratorio, utente/tenant approvati e gruppi con tag `purpose=multiple-lb-validation`; offre i casi `QueueFailure`, `MissingPool`, `Success` e `Reuse`. I primi due preparano e ripristinano guasti solo sul laboratorio; gli altri creano o riusano workload reali. Non usarlo sull'ambiente cliente.
+
+Il [collaudo Azure del DES](tests/live-disk-encryption-set.ps1) richiede due subscription nello stesso tenant, una VM sorgente di prova, un'applicazione privata `func-dr-des-*`, gruppi con tag `purpose=dr-des-validation` e lo stesso `run`, e il percorso target inizialmente vuoto. Avvia tre sessioni sequenziali per verificare preflight bloccato, creazione, riuso, cifratura del disco copiato e messaggi in `FunctionAppLogs`. Non eseguirlo su workload reali.
 
 I tre script live sono separati dai test locali per non avviare accidentalmente risorse: [validazione delle richieste](tests/live-request-validation.ps1), [preflight negativo](tests/live-preflight.ps1) e [attivazione e verifica Azure](tests/live-session.ps1). Leggono gli output Terraform locali, richiedono login e ruoli di verifica sulle risorse del lab e conservano prove in `out/live`, esclusa da Git. Gli ultimi due richiedono `-CsvBlobPath`, `-TargetSubscriptionId` e `-TargetResourceGroup`. Preparare soltanto risorse di test autorizzate; il test negativo richiede un ASG DR deliberatamente assente, mentre quello positivo richiede una destinazione workload inizialmente vuota e una NIC sorgente con ASG/backend pool. Non eseguirli su un ambiente cliente senza approvazione.
 
@@ -563,6 +585,7 @@ Il nuovo [collaudo live delle quattro priorita](tests/live-csv-priority.ps1) usa
 | REQ-ASYNC-002: identificativo generato dal client e sessione persistente. | UUID richiesto, manifest immutabile, conflitto 409 e retry con lo stesso ID. |
 | REQ-ASYNC-003: rispondere dopo conferma della coda, senza eseguire la replica nello starter. | Mancata conferma produce 503; starter senza chiamate al core e con messaggio registrato prima del 202. |
 | REQ-ASYNC-004: controllare soltanto i prerequisiti necessari, prima delle creazioni. | ASG/VNet/subnet/LB/pool/gruppi mancanti bloccano; configurazioni esterne non riconciliate; una riga fallita impedisce tutte le creazioni. |
+| REQ-DES-001 e REQ-DES-002: riusare il DES calcolato oppure crearlo con identita e chiave originali. | Verifiche di percorso, riuso senza scrittura, pianificazione senza creazione nel preflight, creazione prima dei dischi con verifica successiva, propagazione della causa Azure e messaggi operativi in prima persona. |
 | REQ-ASYNC-005: leggere lo stato della sessione richiesta. | Nessun recupero di successi precedenti, omonimi distinti e CSV modificato senza effetti retroattivi. |
 | REQ-CSVLOG-001: usare le due colonne cliente prima delle tre Azure. | Nove etichette accettate, metadati obbligatori, layout e duplicati validati prima dell'accodamento. |
 | REQ-CSVLOG-002: rispettare le quattro priorita. | Ordine reale delle chiamate al core, stabilita delle parita, errori e piano immutabile. |
@@ -575,7 +598,7 @@ Il nuovo [collaudo live delle quattro priorita](tests/live-csv-priority.ps1) usa
 | REQ-DEPLOY-001: pubblicare con i tre riferimenti del target, senza Terraform. | Test PowerShell/Bash con Terraform assente, hostname restituito da Azure e input parziali/misti bloccati prima delle modifiche; compatibilita degli output Terraform verificata separatamente. |
 | REQ-MLB-001: conservare tutte le associazioni LB della NIC replicata. | Due LB omonimi in gruppi distinti, tre pool su due configurazioni IP, verifica della scrittura effettiva, riuso senza duplicati e pool mancante che blocca il preflight. |
 | REQ-RG-001: ricavare i gruppi dalle relazioni sorgenti complete. | Gruppi separati per NIC, VNet, ASG, NSG e ciascun LB; nessuna assunzione che coincidano con il gruppo della VM. |
-| REQ-AUDIT-001 e REQ-HISTORY-001: tracciare azioni e configurazioni, anche prima dell'accodamento. | Eventi di inizio/esito/durata/identita/tentativo, cronologia per sessione e VM, diagnostica Blob prima del worker e test di redazione delle credenziali. |
+| REQ-AUDIT-001 e REQ-HISTORY-001: tracciare azioni e configurazioni, anche prima dell'accodamento. | Eventi di inizio/esito/durata/identita/tentativo, cronologia per sessione e VM, diagnostica Blob prima del worker, errori originali nelle exception del worker e test di redazione delle credenziali. |
 | CON-CONTRACT-001: non cambiare log e risposte cliente esistenti. | Nomi e tipi HTTP verificati, quattro classi e contatori preservati, stage log e metadati cliente mantenuti, confronto con lo stato persistente anche in errore. |
 
 ### Quale collaudo di Load Balancer multipli e logging e stato eseguito

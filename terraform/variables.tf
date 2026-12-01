@@ -85,7 +85,7 @@ variable "private_endpoints_subnet_prefix" {
 
 variable "target_name_suffix" {
   type        = string
-  description = "Default suffix for DR networking and encryption resources and their groups. The Disk Encryption Set name and the workload and NIC groups can be overridden separately."
+  description = "Default suffix for DR networking and encryption resources and their groups. Overrides are available for the Disk Encryption Set name, its Resource Group, and the shared suffix for workload and NIC groups."
   default     = "-DR"
 
   validation {
@@ -111,13 +111,25 @@ variable "target_resource_group_suffix" {
 
 variable "target_des_name_suffix" {
   type        = string
-  description = "Optional suffix appended only to the name used to find the existing DR Disk Encryption Set. Null inherits target_name_suffix. An empty string uses the source name in DR."
+  description = "Optional suffix appended only to the name of the DR Disk Encryption Set to reuse or create. Null inherits target_name_suffix. An empty string uses the source name in DR."
   default     = null
   nullable    = true
 
   validation {
     condition     = var.target_des_name_suffix == null ? true : can(regex("^[A-Za-z0-9_-]*$", var.target_des_name_suffix))
     error_message = "Use only letters, numbers, underscores, and hyphens for the Disk Encryption Set name suffix. Use an empty string for no suffix or omit it to inherit target_name_suffix."
+  }
+}
+
+variable "target_des_rg_suffix" {
+  type        = string
+  description = "Optional suffix appended only to the existing Resource Group in which to reuse or create the DR Disk Encryption Set. Null inherits target_name_suffix. An empty string uses the source Resource Group name in DR."
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.target_des_rg_suffix == null ? true : var.target_des_rg_suffix == trimspace(var.target_des_rg_suffix)
+    error_message = "Use a Disk Encryption Set Resource Group suffix without leading or trailing whitespace, an empty string for no suffix, or omit it to inherit target_name_suffix."
   }
 }
 

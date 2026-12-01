@@ -24,6 +24,7 @@ function Reset-SessionTest {
     $global:CreateConflictError = 'BlobAlreadyExists'
     $global:PreflightFailures = @()
     $global:ReplicationFailures = @()
+    $global:CoreFailureErrors = @{}
     $global:CoreCalls = [System.Collections.Generic.List[object]]::new()
     $global:CapturedResponse = $null
     $env:CSV_CONTAINER_NAME = 'dr-configs'
@@ -41,7 +42,7 @@ function Reset-SessionTest {
 & (Get-Module DRSessions) {
     function script:New-DRStorageClient { return $global:TestClient }
     function script:Invoke-DRStorageRequest {
-        param($Client, $Method, $Uri, $Headers = @{}, $Body, $ContentType, $AllowedStatus = @(200))
+        param($Client, $Method, $Uri, $Messages, $Headers = @{}, $Body, $ContentType, $AllowedStatus = @(200))
         $code = 200
         $content = ''
         $responseHeaders = @{}
@@ -97,7 +98,7 @@ function script:Invoke-VMReplication {
         SourceSubscriptionId = $SourceSubscription
         TargetSubscriptionId = "$SourceSubscription-dr"
         Status = $(if ($failure) { 'Failed' } else { 'Succeeded' })
-        Error = $(if ($failure) { 'Required ASG is missing.' } else { $null })
+        Error = $(if ($failure) { Protect-DRAuditText ($global:CoreFailureErrors[$SourceVmName] ?? 'Required ASG is missing.') } else { $null })
     }
 }
 }

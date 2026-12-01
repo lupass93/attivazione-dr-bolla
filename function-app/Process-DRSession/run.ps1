@@ -5,6 +5,15 @@ $appRoot = Split-Path $PSScriptRoot -Parent
 Import-Module (Join-Path $appRoot 'Modules/DRSessions/DRSessions.psm1') -ErrorAction Stop
 Import-Module (Join-Path $appRoot 'Modules/DRCore/DRCore.psm1') -ErrorAction Stop
 Initialize-DRAudit -FunctionName 'Process-DRSession'
+
+function Get-DRSessionFailureDetails {
+    param([object[]]$Results)
+    $details = $Results | Where-Object status -eq 'FAILED' | ForEach-Object {
+        "VM '$($_.vmName)' (source subscription '$($_.sourceSubscription)', resource group '$($_.sourceResourceGroup)'): $($_.error)"
+    }
+    return Protect-DRAuditText ($details -join "`n")
+}
+
 $client = $null
 $claimed = $false
 $sessionId = ''
@@ -25,12 +34,14 @@ try {
         if ($null -eq $record) { throw "Session '$sessionId' is not registered." }
         $state = $record.Value
         if ($state.status -in @('SUCCEEDED', 'FAILED')) {
-            Write-Host "Session $sessionId is already terminal; duplicate queue delivery ignored."
+            Write-DRAuditEvent -Operation 'Queue trigger - deduplicazione della sessione con esito finale' -Status Skipped `
+                -Description 'Ho ignorato il messaggio duplicato: ho trovato una sessione con esito finale.' -Destination TelemetryOnly
             return
         }
         if ($state.status -in @('PREFLIGHT', 'RUNNING')) {
             if ($state.messageId -ne $messageId) {
-                Write-Host "Session $sessionId is owned by another message; duplicate submission ignored."
+                Write-DRAuditEvent -Operation 'Queue trigger - controllo del messaggio proprietario della sessione' -Status Skipped `
+                    -Description 'Ho ignorato il duplicato: la sessione risulta in elaborazione con un altro messaggio.' -Destination TelemetryOnly
                 return
             }
             $claimed = $true
@@ -47,11 +58,15 @@ try {
             $claimed = $true
             break
         }
-        Write-Host "Session $sessionId was claimed concurrently; reading its state again."
+        if ($attempt -lt 4) {
+            Write-DRAuditEvent -Operation 'Queue trigger - acquisizione della sessione con scrittura condizionale ETag' -Status Retry `
+                -Attempt ($attempt + 1) -Description 'Non ho acquisito la sessione. Mi appresto a rileggere lo stato prima di riprovare.' -Destination TelemetryOnly
+        }
     }
     if (-not $claimed) { throw 'Session ownership could not be acquired.' }
 
-    $manifestRecord = Read-DRDocument $client "sessions/$sessionId/request.json"
+    $manifestRecord = Read-DRDocument $client "sessions/$sessionId/request.json" `
+        -Messages (New-DRAuditActionMessages 'caricare' 'caricato' 'il piano di ripristino con le macchine virtuali e il loro ordine di elaborazione.')
     if ($null -eq $manifestRecord -or $manifestRecord.Value.sessionId -ne $sessionId) { throw 'The immutable session manifest is missing or invalid.' }
     $manifest = $manifestRecord.Value
     $results = @($state.results)
@@ -62,6 +77,9 @@ try {
     $arguments.LogStorageAccountName = $client.AccountName
     $arguments.SessionId = $sessionId
 
+    Set-DRAuditContext -Phase Preflight
+    Write-DRAuditEvent -Operation 'Preflight DR - preparazione dei controlli di esistenza e accesso' -Status InProgress -Destination TelemetryOnly `
+        -Description "Sto preparando la verifica dei prerequisiti: ho caricato il piano per $($manifest.rows.Count) macchine virtuali. In questa fase non creo risorse da replicare."
     for ($index = 0; $index -lt $manifest.rows.Count; $index++) {
         $row = $manifest.rows[$index]
         if ($manifest.schemaVersion -ge 2) {
@@ -72,6 +90,7 @@ try {
         Update-DRSessionState $client $sessionId -OwnerMessageId $messageId -Changes @{ results = $results } | Out-Null
         $check = Invoke-VMReplication @arguments -SourceSubscription $row.SourceSubscription `
             -SourceResourceGroup $row.SourceResourceGroup -SourceVmName $row.SourceVmName -PreflightOnly
+        Set-DRAuditContext -VmName '' -Criticita '' -Acronimo '' -Stage ''
         $results[$index].sourceSubscriptionId = $check.SourceSubscriptionId
         $results[$index].targetSubscriptionId = $check.TargetSubscriptionId
         $results[$index].status = if ($check.Status -eq 'Succeeded') { 'PREFLIGHT_PASSED' } else { 'FAILED' }
@@ -94,10 +113,14 @@ try {
             error = 'DR prerequisites were not satisfied. No workload resources were created by this session.'
             completedAt = [datetime]::UtcNow.ToString('o')
         } | Out-Null
-        throw 'DR preflight failed; inspect the session results and stage logs.'
+        $failureDetails = Get-DRSessionFailureDetails $results
+        throw "DR preflight failed; inspect the session results and stage logs.`n$failureDetails"
     }
 
+    Set-DRAuditContext -Phase Replication
     Update-DRSessionState $client $sessionId -OwnerMessageId $messageId -Changes @{ status = 'RUNNING'; phase = 'Replication' } | Out-Null
+    Write-DRAuditEvent -Operation 'Replica DR - avvio sequenziale delle macchine virtuali' -Status Started -Destination TelemetryOnly `
+        -Description "Ho verificato tutti i prerequisiti. Mi appresto a eseguire le repliche nell'ordine del piano."
     for ($index = 0; $index -lt $manifest.rows.Count; $index++) {
         $row = $manifest.rows[$index]
         if ($manifest.schemaVersion -ge 2) {
@@ -109,6 +132,7 @@ try {
         Update-DRSessionState $client $sessionId -OwnerMessageId $messageId -Changes @{ results = $results } | Out-Null
         $result = Invoke-VMReplication @arguments -SourceSubscription $row.SourceSubscription `
             -SourceResourceGroup $row.SourceResourceGroup -SourceVmName $row.SourceVmName
+        Set-DRAuditContext -VmName '' -Criticita '' -Acronimo '' -Stage ''
         $results[$index].status = if ($result.Status -eq 'Succeeded') { 'SUCCEEDED' } else { 'FAILED' }
         $results[$index].error = $result.Error
         if ($manifest.schemaVersion -ge 2) { $results[$index].completedAt = [datetime]::UtcNow.ToString('o') }
@@ -120,11 +144,18 @@ try {
         completedAt = [datetime]::UtcNow.ToString('o'); requiresReview = $failed
         error = $(if ($failed) { 'One or more VM replications failed; inspect results and partial resources.' } else { $null })
     } | Out-Null
-    if ($failed) { throw 'DR replication failed; its terminal failure is persisted.' }
-    Write-Host "Session $sessionId completed successfully."
+    if ($failed) {
+        $failureDetails = Get-DRSessionFailureDetails $results
+        throw "DR replication failed; its terminal failure is persisted.`n$failureDetails"
+    }
+    Write-DRAuditEvent -Operation 'Replica DR - completamento della sessione (SUCCEEDED)' -Status Succeeded `
+        -Description 'Ho completato la replica per tutte le macchine virtuali richieste.' -Destination TelemetryOnly
 }
 catch {
-    Write-DRAuditEvent -Operation 'Process queued DR session' -Status Failed -ErrorMessage $_.Exception.Message
+    Set-DRAuditContext -VmName '' -Criticita '' -Acronimo '' -Stage ''
+    Write-DRAuditEvent -Operation 'Process queued DR session' -Status Failed -ErrorMessage $_.Exception.Message `
+        -TechnicalAction 'Process-DRSession - elaborazione del messaggio e verifica dell''esito della sessione' `
+        -Description 'Non ho completato il ripristino. La causa indica dove mi sono interrotto o quali repliche sono fallite.'
     if ($claimed) {
         $current = Get-DRSessionState $client $sessionId
         if ($current.Value.status -notin @('SUCCEEDED', 'FAILED')) {

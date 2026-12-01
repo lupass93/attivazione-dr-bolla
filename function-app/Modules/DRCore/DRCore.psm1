@@ -25,10 +25,16 @@ $script:LogStorageContext = $null
 $script:LogMetadata = $null
 
 function Write-Log {
+    [CmdletBinding(DefaultParameterSetName = 'Operator')]
     param(
-        [Parameter(Mandatory = $true)] [string]$Message,
-        [ValidateSet('INFO', 'WARN', 'ERROR')] [string]$Level = 'INFO',
-        [string]$VmName = ''
+        [Parameter(Mandatory, Position = 0)] [string]$Message,
+        [Parameter(Position = 1)][ValidateSet('INFO', 'WARN', 'ERROR')] [string]$Level = 'INFO',
+        [string]$VmName = '',
+        [Parameter(Mandatory, ParameterSetName = 'Operator')][string]$TechnicalAction,
+        [Parameter(Mandatory, ParameterSetName = 'Operator')][string]$Description,
+        [Parameter(ParameterSetName = 'Operator')]
+        [ValidateSet('Started', 'InProgress', 'Succeeded', 'Failed', 'Observed', 'Skipped', 'Warning')][string]$Status = 'Observed',
+        [Parameter(Mandatory, ParameterSetName = 'ArchiveOnly')][switch]$ArchiveOnly
     )
     $ts     = Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fffK'
     $prefix = if ($VmName) { "[$VmName] " } else { '' }
@@ -38,8 +44,12 @@ function Write-Log {
         if ($script:LogMetadata.Acronimo) { $prefix += "[Acronimo=$($script:LogMetadata.Acronimo)] " }
     }
     $line   = Protect-DRAuditText "$ts [$Level] ${prefix}$Message"
-    Write-Host $line
     [void]$script:LogBuffer.Enqueue($line)
+    if (-not $ArchiveOnly) {
+        $detail = if ($Level -in @('WARN', 'ERROR')) { $Message } else { '' }
+        Write-DRAuditEvent -Operation $TechnicalAction -Description $Description -Status $Status `
+            -ErrorMessage $detail -Destination TelemetryOnly
+    }
 }
 
 function Get-RbacHint {
@@ -47,7 +57,7 @@ function Get-RbacHint {
     if ($Exception.Message -match 'AuthorizationFailed|Forbidden|does not have authorization|insufficient privileges|Access denied') {
         return ('RBAC hint: Ensure the managed identity has Reader on source subscription/RG, ' +
             'Contributor on target disk/VM RGs, Network Contributor on target VNet RG, ' +
-                'and Reader on target DES RG.')
+            'and read access to target DES. To create a missing DES, also verify target DES write access and Managed Identity Operator on the primary DES user-assigned identity.')
     }
     return $null
 }
@@ -56,6 +66,7 @@ function Invoke-WithRetry {
     param(
         [Parameter(Mandatory = $true)] [scriptblock]$ScriptBlock,
         [Parameter(Mandatory = $true)] [string]$Operation,
+        [string]$TechnicalAction = "Azure PowerShell - $Operation",
         [int]$MaxAttempts        = 5,
         [int]$InitialDelaySeconds = 2
     )
@@ -73,8 +84,10 @@ function Invoke-WithRetry {
             }
             $delay = [Math]::Min(30, [int]($InitialDelaySeconds * [Math]::Pow(2, ($attempt - 1))))
             Write-DRAuditEvent -Operation $Operation -Status Retry -Attempt $attempt -ErrorMessage $_.Exception.Message `
+                -TechnicalAction "$TechnicalAction (retry)" `
+                -Description "Ho ricevuto un errore al tentativo $attempt. Attendo $delay secondi prima di riprovare con il tentativo $($attempt + 1) di $MaxAttempts." `
                 -Details @{ nextAttempt = $attempt + 1; delaySeconds = $delay }
-            Write-Log "Transient failure in '$Operation'. Retrying in $delay s (attempt $attempt/$MaxAttempts)." 'WARN'
+            Write-Log "Transient failure in '$Operation'. Retrying in $delay s (attempt $attempt/$MaxAttempts)." 'WARN' -ArchiveOnly
             Start-Sleep -Seconds $delay
         }
         finally { Set-DRAuditContext -Attempt 1 }
@@ -234,7 +247,7 @@ function Invoke-DRControlOperation {
         'Get-AzApplicationSecurityGroup' = 'Microsoft.Network/applicationSecurityGroups'
         'Get-AzNetworkSecurityGroup' = 'Microsoft.Network/networkSecurityGroups'
         'Get-AzLoadBalancer' = 'Microsoft.Network/loadBalancers'
-        'Get-AzDiskEncryptionSet' = 'Microsoft.Compute/diskEncryptionSets'
+        'Get-AzDiskEncryptionSet' = 'Microsoft.Compute/diskEncryptionSets'; 'New-AzDiskEncryptionSet' = 'Microsoft.Compute/diskEncryptionSets'
     }
     if (-not $ResourceId) {
         $ResourceId = "/subscriptions/$subscription"
@@ -244,11 +257,134 @@ function Invoke-DRControlOperation {
     if ($Command -eq 'Get-AzSubscription') { $ResourceId = "/tenants/$($Parameters.TenantId)/subscriptions"; $subscription = '' }
     if ($Command -eq 'Connect-AzAccount' -and -not $subscription) { $ResourceId = "/tenants/$($Parameters.Tenant)" }
     $plane = if ($Command -eq 'Connect-AzAccount') { 'Identity' } else { 'Control' }
+    $messages = switch ($Command) {
+        'Connect-AzAccount'              { New-DRAuditActionMessages 'effettuare' 'effettuato' 'l''accesso ad Azure con la Managed Identity.' }
+        'Get-AzSubscription'             { New-DRAuditActionMessages 'elencare' 'elencato' 'le subscription accessibili per individuare origine e destinazione.' }
+        'Get-AzResourceGroup'            { New-DRAuditActionMessages 'verificare' 'verificato' 'la presenza del Resource Group richiesto.' }
+        'Get-AzVM'                       { New-DRAuditActionMessages 'leggere' 'letto' 'la configurazione della macchina virtuale.' }
+        'New-AzVM'                       { New-DRAuditActionMessages 'creare' 'creato' 'la macchina virtuale di ripristino con i dischi e la scheda di rete di destinazione.' }
+        'Get-AzDisk'                     { New-DRAuditActionMessages 'leggere' 'letto' 'configurazione e cifratura del disco gestito.' }
+        'New-AzDisk'                     { New-DRAuditActionMessages 'creare' 'creato' 'un disco gestito di ripristino copiando direttamente il disco sorgente.' }
+        'Get-AzNetworkInterface'         { New-DRAuditActionMessages 'leggere' 'letto' 'indirizzi e collegamenti della scheda di rete.' }
+        'New-AzNetworkInterface'         { New-DRAuditActionMessages 'creare' 'creato' 'la scheda che collega la macchina virtuale alla rete di ripristino.' }
+        'Set-AzNetworkInterface'         { New-DRAuditActionMessages 'modificare' 'modificato' 'i collegamenti della scheda ai backend pool dei Load Balancer di ripristino.' }
+        'Get-AzVirtualNetwork'           { New-DRAuditActionMessages 'leggere' 'letto' 'la rete virtuale per individuare la subnet della macchina virtuale.' }
+        'Get-AzApplicationSecurityGroup' { New-DRAuditActionMessages 'verificare' 'verificato' 'la presenza del gruppo che identifica le schede dell''applicazione nelle regole di rete.' }
+        'Get-AzNetworkSecurityGroup'     { New-DRAuditActionMessages 'verificare' 'verificato' 'la presenza del gruppo che definisce le regole del traffico di rete.' }
+        'Get-AzLoadBalancer'             { New-DRAuditActionMessages 'leggere' 'letto' 'la configurazione del Load Balancer per individuare i backend pool richiesti.' }
+        'Get-AzDiskEncryptionSet'        { New-DRAuditActionMessages 'leggere' 'letto' 'il Disk Encryption Set per verificare cifratura e regione dei dischi di ripristino.' }
+        'New-AzDiskEncryptionSet'        { New-DRAuditActionMessages 'creare' 'creato' 'il Disk Encryption Set di ripristino con la stessa Managed Identity e la stessa chiave del primario.' }
+        default { New-DRAuditActionMessages 'eseguire' 'eseguito' "il comando Azure PowerShell $Command." }
+    }
+    $notFoundErrorCode = ''
+    if ($Command -eq 'Get-AzDiskEncryptionSet' -and $AllowNotFound) {
+        $notFoundErrorCode = 'ResourceNotFound'
+        $messages.NotFound = 'Non ho trovato il Disk Encryption Set di ripristino nel percorso calcolato.'
+    }
     $parametersForCall = $Parameters.Clone()
     $parametersForCall['ErrorAction'] = 'Stop'
-    return Invoke-DRAzureOperation -Operation $Command -Plane $plane -ResourceId $ResourceId -Profile $profile `
+    return Invoke-DRAzureOperation -Operation $Command -TechnicalAction "Azure PowerShell - $Command" -Messages $messages `
+        -Plane $plane -ResourceId $ResourceId -Profile $profile `
         -IdentityClientId $IdentityClientId -SubscriptionId $subscription -ResourceGroup $group -AllowNotFound:$AllowNotFound `
+        -NotFoundErrorCode $notFoundErrorCode `
         -ScriptBlock { & $Command @parametersForCall }
+}
+
+function Assert-DRDiskEncryptionSet {
+    param([AllowNull()][object]$DiskEncryptionSet, [string]$ResourceId)
+    if ($null -eq $DiskEncryptionSet -or $DiskEncryptionSet.Id -ne $ResourceId) {
+        throw "The Disk Encryption Set read did not return the expected resource '$ResourceId'."
+    }
+    if ($DiskEncryptionSet.ProvisioningState -ne 'Succeeded' -or [string]::IsNullOrWhiteSpace($DiskEncryptionSet.Location)) {
+        throw "Disk Encryption Set '$ResourceId' is not ready: provisioning state '$($DiskEncryptionSet.ProvisioningState)', region '$($DiskEncryptionSet.Location)'."
+    }
+    if ($DiskEncryptionSet.EncryptionType -notin @('EncryptionAtRestWithCustomerKey', 'EncryptionAtRestWithPlatformAndCustomerKeys')) {
+        throw "Disk Encryption Set '$ResourceId' must specify a supported customer-managed encryption type."
+    }
+}
+
+function Find-DRTargetDiskEncryptionSet {
+    param([hashtable]$Reference, [object]$TargetProfile)
+    $des = Invoke-WithRetry -Operation "Get-AzDiskEncryptionSet $($Reference.Name)" -ScriptBlock {
+        Invoke-DRControlOperation 'Get-AzDiskEncryptionSet' @{
+            ResourceGroupName = $Reference.ResourceGroup; Name = $Reference.Name; DefaultProfile = $TargetProfile
+        } -ResourceId $Reference.Id -AllowNotFound
+    }
+    if ($null -ne $des) { Assert-DRDiskEncryptionSet $des $Reference.Id }
+    return $des
+}
+
+function Get-DRDiskEncryptionSetCreateArguments {
+    param([hashtable]$Reference, [object]$SourceProfile, [string]$TargetSubscriptionId)
+    if ($Reference.SourceSubscriptionId -ne $SourceProfile.Subscription.Id) {
+        throw "Source Disk Encryption Set '$($Reference.SourceId)' is not in the resolved primary subscription."
+    }
+    $sourceDes = Invoke-WithRetry -Operation "Get-AzDiskEncryptionSet $($Reference.SourceName)" -ScriptBlock {
+        Invoke-DRControlOperation 'Get-AzDiskEncryptionSet' @{
+            ResourceGroupName = $Reference.SourceResourceGroup; Name = $Reference.SourceName; DefaultProfile = $SourceProfile
+        } -ResourceId $Reference.SourceId
+    }
+    Assert-DRDiskEncryptionSet $sourceDes $Reference.SourceId
+    $identity = Get-OptionalProp $sourceDes 'Identity'
+    $assignedIdentities = Get-OptionalProp $identity 'UserAssignedIdentities'
+    if (([string](Get-OptionalProp $identity 'Type') -split ',\s*') -notcontains 'UserAssigned' -or
+        $assignedIdentities -isnot [System.Collections.IDictionary] -or $assignedIdentities.Count -ne 1) {
+        throw "Source Disk Encryption Set '$($Reference.SourceId)' must have exactly one user-assigned managed identity to create a DR set."
+    }
+    $identityId = [string]@($assignedIdentities.Keys)[0]
+    if ($identityId -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft.ManagedIdentity/userAssignedIdentities/[^/]+$') {
+        throw "Source Disk Encryption Set '$($Reference.SourceId)' returned an invalid user-assigned managed identity ID."
+    }
+    $activeKey = Get-OptionalProp $sourceDes 'ActiveKey'
+    $keyUrl = [string](Get-OptionalProp $activeKey 'KeyUrl')
+    $keyUri = $null
+    if (-not [uri]::TryCreate($keyUrl, [UriKind]::Absolute, [ref]$keyUri) -or $keyUri.Scheme -ne 'https' -or
+        $keyUri.UserInfo -or $keyUri.Query -or $keyUri.Fragment -or $keyUri.AbsolutePath -notmatch '^/keys/[^/]+/[^/]+$') {
+        throw "Source Disk Encryption Set '$($Reference.SourceId)' has no valid versioned Key Vault key URL."
+    }
+    $arguments = @{
+        Location = $sourceDes.Location; EncryptionType = $sourceDes.EncryptionType
+        IdentityType = 'UserAssigned'; UserAssignedIdentity = @{ $identityId = @{} }; KeyUrl = $keyUrl
+        RotationToLatestKeyVersionEnabled = [bool](Get-OptionalProp $sourceDes 'RotationToLatestKeyVersionEnabled')
+    }
+    $vaultId = [string](Get-OptionalProp (Get-OptionalProp $activeKey 'SourceVault') 'Id')
+    if ($vaultId -match '^/subscriptions/([^/]+)/' -and $Matches[1] -eq $TargetSubscriptionId) {
+        $arguments.SourceVaultId = $vaultId
+    }
+    $federatedClientId = [string](Get-OptionalProp $sourceDes 'FederatedClientId')
+    if ($federatedClientId -and $federatedClientId -ne 'None') { $arguments.FederatedClientId = $federatedClientId }
+    return $arguments
+}
+
+function New-DRTargetDiskEncryptionSet {
+    param([hashtable]$Reference, [hashtable]$CreateArguments, [object]$TargetProfile)
+    $configuration = New-AzDiskEncryptionSetConfig @CreateArguments -ErrorAction Stop
+    $existing = Find-DRTargetDiskEncryptionSet $Reference $TargetProfile
+    if ($null -ne $existing) {
+        Write-DRAuditEvent -Operation 'Reuse DR disk encryption set' -Status Observed -ResourceId $Reference.Id `
+            -TechnicalAction 'Disk Encryption Set di ripristino - riuso dopo nuovo Get-AzDiskEncryptionSet' `
+            -Description 'Ho trovato il Disk Encryption Set al secondo controllo. Non l''ho modificato.'
+        return $existing
+    }
+
+    Invoke-DRControlOperation 'New-AzDiskEncryptionSet' @{
+        ResourceGroupName = $Reference.ResourceGroup; Name = $Reference.Name
+        InputObject = $configuration; DefaultProfile = $TargetProfile; Confirm = $false
+    } -ResourceId $Reference.Id | Out-Null
+    $created = Find-DRTargetDiskEncryptionSet $Reference $TargetProfile
+    Assert-DRDiskEncryptionSet $created $Reference.Id
+    $identities = Get-OptionalProp (Get-OptionalProp $created 'Identity') 'UserAssignedIdentities'
+    $identityId = [string]@($CreateArguments.UserAssignedIdentity.Keys)[0]
+    if ($identities -isnot [System.Collections.IDictionary] -or $identities.Count -ne 1 -or $identityId -notin $identities.Keys -or
+        (Get-OptionalProp (Get-OptionalProp $created 'ActiveKey') 'KeyUrl') -cne $CreateArguments.KeyUrl -or
+        $created.EncryptionType -ne $CreateArguments.EncryptionType) {
+        throw "Disk Encryption Set '$($Reference.Id)' was created but the read-back did not confirm the requested identity, key and encryption type."
+    }
+    Write-DRAuditEvent -Operation 'Verify created DR disk encryption set' -Status Succeeded -ResourceId $Reference.Id `
+        -TechnicalAction 'Azure PowerShell - verifica di identity.userAssignedIdentities e activeKey dopo Get-AzDiskEncryptionSet' `
+        -Description 'Ho verificato che il nuovo Disk Encryption Set usi la stessa identita e la stessa versione della chiave del primario.' `
+        -Details @{ sourceDesId = $Reference.SourceId; identityId = $identityId; keyUrl = $CreateArguments.KeyUrl }
+    return $created
 }
 
 function Get-OptionalProp {
@@ -310,13 +446,17 @@ function Upload-StageLog {
     )
     if ([string]::IsNullOrWhiteSpace($LogStorageAccountName) -or [string]::IsNullOrWhiteSpace($LogContainerName) -or
         [string]::IsNullOrWhiteSpace($script:LogPrefix)) {
-        Write-Log "Skipping stage log upload (storage not configured)." 'WARN' -VmName $VmName
+        Write-Log "Skipping stage log upload (storage not configured)." 'WARN' -VmName $VmName -Status Warning `
+            -TechnicalAction 'File di fase - upload in Azure Blob Storage' `
+            -Description 'Non ho caricato il file di fase: manca la configurazione di storage o il percorso della macchina virtuale.'
         return
     }
     try {
         $logEntries = @($script:LogBuffer)
         if ($logEntries.Count -eq 0) {
-            Write-Log "No log entries to upload for stage $StageId." -VmName $VmName
+            Write-Log "No log entries to upload for stage $StageId." -VmName $VmName -Status Skipped `
+                -TechnicalAction "File di fase $StageId - upload in Azure Blob Storage" `
+                -Description 'Non ho caricato un file di fase: non ho trovato messaggi da salvare.'
             return
         }
         $logContent = $logEntries -join "`n"
@@ -332,20 +472,24 @@ function Upload-StageLog {
                 $storageSubscription = $Matches[1]; $storageGroup = $Matches[2]
             }
             Invoke-DRAzureOperation -Operation 'Set-AzStorageBlobContent (stage log)' -Plane Data `
+                -TechnicalAction 'Azure PowerShell - Set-AzStorageBlobContent (upload del file di fase)' `
+                -Messages (New-DRAuditActionMessages 'salvare' 'salvato' "il log del passaggio $StageId della macchina virtuale.") `
                 -ResourceId "https://$LogStorageAccountName.blob.core.windows.net/$LogContainerName/$logBlobName" `
                 -Profile $script:SourceContext -IdentityClientId $env:SOURCE_IDENTITY_CLIENT_ID `
                 -SubscriptionId $storageSubscription -ResourceGroup $storageGroup -ScriptBlock {
                     Set-AzStorageBlobContent -Context $script:LogStorageContext -Container $LogContainerName `
                         -File $tmpLog -Blob $logBlobName -Force -ErrorAction Stop | Out-Null
                 } | Out-Null
-            Write-Log "Stage $StageId log uploaded: $logBlobName" -VmName $VmName
+            Write-Log "Stage $StageId log uploaded: $logBlobName" -VmName $VmName -ArchiveOnly
         }
         finally {
             Remove-Item $tmpLog -Force -ErrorAction SilentlyContinue
         }
     }
     catch {
-        Write-Log "Failed to upload stage $StageId log: $($_.Exception.Message)" 'WARN' -VmName $VmName
+        Write-Log "Failed to upload stage $StageId log: $($_.Exception.Message)" 'WARN' -VmName $VmName -Status Failed `
+            -TechnicalAction "File di fase $StageId - preparazione e upload in Azure Blob Storage" `
+            -Description 'Non ho potuto salvare il file di fase. Il risultato della replica non cambia.'
     }
 }
 
@@ -461,7 +605,9 @@ function Get-DRPrerequisites {
                 if ($matches.Count -ne 1) { throw "Required backend pool '$expectedPoolName' is missing or ambiguous." }
                 $pool = $matches[0]
                 $poolsBySourceId[$poolReference.SourceId] = $pool
-                Write-Log "Resolved backend pool '$($poolReference.SourceId)' to '$($pool.Id)'." -VmName $VmName
+                Write-Log "Resolved backend pool '$($poolReference.SourceId)' to '$($pool.Id)'." -VmName $VmName `
+                    -TechnicalAction 'Azure Load Balancer - mapping del backend pool sorgente al pool di ripristino' `
+                    -Description "Ho trovato il backend pool di destinazione '$($pool.Id)' per il pool sorgente '$($poolReference.SourceId)'."
             }
         }
         catch { $errors.Add("Load Balancer '$($reference.Id)' / backend pools: $($_.Exception.Message)") }
@@ -475,10 +621,16 @@ function Get-DRPrerequisites {
         catch { $errors.Add("Load Balancer '$LoadBalancerName' / backend pool: $($_.Exception.Message)") }
     }
     if ($errors.Count -gt 0) {
-        foreach ($errorMessage in $errors) { Write-Log $errorMessage 'ERROR' -VmName $VmName }
+        foreach ($errorMessage in $errors) {
+            Write-Log $errorMessage 'ERROR' -VmName $VmName -Status Failed `
+                -TechnicalAction 'Preflight DR - verifica di esistenza e accesso alle risorse Azure' `
+                -Description 'Non ho potuto confermare uno dei prerequisiti richiesti per la replica.'
+        }
         throw "DR prerequisites are missing or inaccessible: $($errors -join ' | ')"
     }
-    Write-Log 'DR prerequisite existence checks passed; network rules and external configuration are not reconciled.' -VmName $VmName
+    Write-Log 'DR prerequisite existence checks passed; network rules and external configuration are not reconciled.' -VmName $VmName `
+        -TechnicalAction 'Preflight DR - verifica di esistenza e accesso alle risorse Azure' -Status Succeeded `
+        -Description 'Ho verificato la presenza e la leggibilita delle risorse richieste. Non ho confrontato le regole di rete o le configurazioni esterne.'
     return @{
         Subnet = $subnet; AsgIds = @($asgIds); AsgsBySourceId = $asgsBySourceId
         NsgsBySourceId = $nsgsBySourceId; PoolsBySourceId = $poolsBySourceId
@@ -601,7 +753,9 @@ function Invoke-VMReplication {
         $currentStage = 'Initialization'
 
         # ── Resolve subscriptions ───────────────────────────────────────────────
-        Write-Log "Resolving subscriptions." -VmName $SourceVmName
+        Write-Log "Resolving subscriptions." -VmName $SourceVmName -Status Started `
+            -TechnicalAction 'Routing DR - risoluzione delle subscription di origine e destinazione' `
+            -Description 'Mi appresto a individuare da quale subscription leggere la macchina virtuale e in quale eseguire il ripristino.'
 
         $script:LogPrefix = $null
         if ([string]::IsNullOrWhiteSpace($env:SOURCE_IDENTITY_CLIENT_ID) -or
@@ -639,8 +793,10 @@ function Invoke-VMReplication {
         } -IdentityClientId $env:TARGET_IDENTITY_CLIENT_ID).Context
         $result.TargetSubscriptionId = [string]$targetSub.Id
 
-        Write-Log "Source sub: '$($sourceSub.Name)' | Target sub: '$($targetSub.Name)'" -VmName $SourceVmName
+        Write-Log "Source sub: '$($sourceSub.Name)' | Target sub: '$($targetSub.Name)'" -VmName $SourceVmName -ArchiveOnly
         Write-DRAuditEvent -Operation 'Resolve source and DR subscriptions' -ResourceId "/subscriptions/$($sourceSub.Id)" `
+            -TechnicalAction 'Routing DR - mapping delle subscription di origine e destinazione' `
+            -Description "Ho abbinato la subscription sorgente '$($sourceSub.Name)' alla subscription di ripristino '$($targetSub.Name)'." `
             -Details @{ source = @{ id = $sourceSub.Id; name = $sourceSub.Name }; target = @{ id = $targetSub.Id; name = $targetSub.Name } }
 
         # Derived target resource groups
@@ -650,7 +806,9 @@ function Invoke-VMReplication {
         # ── Stage A: Discover source VM configuration ───────────────────────────
         $currentStage = 'A'
         Set-DRAuditContext -Stage $currentStage
-        Write-Log 'Stage A: Discovering source VM configuration.' -VmName $SourceVmName
+        Write-Log 'Stage A: Discovering source VM configuration.' -VmName $SourceVmName -Status Started `
+            -TechnicalAction 'Stage A - inventario della VM, della rete e dei dischi sorgente' `
+            -Description 'Mi appresto a rilevare la configurazione della macchina virtuale da replicare.'
         Set-SubscriptionContext -SubscriptionId $sourceSub.Id -FriendlyName $sourceSub.Name -Source
 
         $sourceVm = Invoke-WithRetry -Operation "Get-AzVM $SourceVmName" -ScriptBlock {
@@ -694,9 +852,13 @@ function Invoke-VMReplication {
         $srcAsgIds = @($srcAsgIds | Sort-Object -Unique)
         if ($srcAsgIds.Count -gt 0) {
             $asgNames = ($srcAsgIds | ForEach-Object { Get-LastNameFromId -ResourceId $_ }) -join ', '
-            Write-Log "Source NIC '$sourceNicName' has $($srcAsgIds.Count) ASG(s): $asgNames." -VmName $SourceVmName
+            Write-Log "Source NIC '$sourceNicName' has $($srcAsgIds.Count) ASG(s): $asgNames." -VmName $SourceVmName `
+                -TechnicalAction 'Scheda di rete sorgente - inventario degli Application Security Group' `
+                -Description "Ho rilevato questi gruppi per le regole di rete della scheda '$sourceNicName': $asgNames."
         } else {
-            Write-Log "Source NIC '$sourceNicName' has no Application Security Groups." -VmName $SourceVmName
+            Write-Log "Source NIC '$sourceNicName' has no Application Security Groups." -VmName $SourceVmName `
+                -TechnicalAction 'Scheda di rete sorgente - inventario degli Application Security Group' `
+                -Description "Non ho trovato gruppi per le regole applicative di rete associati alla scheda '$sourceNicName'."
         }
 
         # Discover VNet and derive target VNet/RG
@@ -742,6 +904,8 @@ function Invoke-VMReplication {
             }
         })
         Write-DRAuditEvent -Operation 'Discover VM and networking configuration' -ResourceId $sourceVm.Id `
+            -TechnicalAction 'Inventario sorgente - configurazione VM, interfacce di rete, subnet e riferimenti alle risorse' `
+            -Description 'Ho rilevato la configurazione della macchina virtuale e della rete per individuare le risorse corrispondenti nel ripristino.' `
             -Details @{
                 sourceVm = @{ id = $sourceVm.Id; name = $sourceVm.Name; resourceGroup = $SourceResourceGroup; size = $sourceVm.HardwareProfile.VmSize
                     networkInterfaceIds = @($sourceVm.NetworkProfile.NetworkInterfaces.Id) }
@@ -753,7 +917,9 @@ function Invoke-VMReplication {
                 targetVnet = @{ name = $targetVnetName; resourceGroup = $targetVnetRg; subnet = $targetSubnetName }
                 asgs = $asgReferences; nsgs = $nsgReferences; loadBalancers = $loadBalancerReferences
             }
-        Write-Log "Resolved $($loadBalancerReferences.Count) Load Balancer(s) from complete source IDs; NIC target RG='$targetNicRg', VNet target RG='$targetVnetRg'." -VmName $SourceVmName
+        Write-Log "Resolved $($loadBalancerReferences.Count) Load Balancer(s) from complete source IDs; NIC target RG='$targetNicRg', VNet target RG='$targetVnetRg'." -VmName $SourceVmName `
+            -TechnicalAction 'Mapping di rete DR - Load Balancer, interfaccia di rete e Virtual Network per Resource Group' `
+            -Description "Ho individuato $($loadBalancerReferences.Count) Load Balancer. Ho selezionato '$targetNicRg' per la scheda di rete e '$targetVnetRg' per la rete virtuale."
 
         # Upload Stage A log
         Upload-StageLog -VmName $SourceVmName -StageId 'A' -StageDescription 'Discover' -Failed $false `
@@ -781,10 +947,10 @@ function Invoke-VMReplication {
         if ([string]::IsNullOrWhiteSpace($desSourceId)) {
             throw "OS disk '$osDiskName' has no Disk Encryption Set. DES is required for encrypted DR replication."
         }
-        $srcDesName    = Get-LastNameFromId  -ResourceId $desSourceId
-        $srcDesRg      = Get-IdSegmentValue  -ResourceId $desSourceId -SegmentName 'resourceGroups'
-        $targetDesName = "${srcDesName}${effDesNameSuffix}"
-        $targetDesRg   = "${srcDesRg}${effDesRgSuffix}"
+        $desReference = Resolve-DRResourceReference $desSourceId 'Microsoft.Compute/diskEncryptionSets' `
+            $targetSub.Id $effDesNameSuffix $effDesRgSuffix
+        $targetDesName = $desReference.Name
+        $targetDesRg   = $desReference.ResourceGroup
 
         $osSP = Get-OptionalProp -Object $osDisk -PropertyName 'SharingProfile'
         [void]$diskList.Add([pscustomobject]@{
@@ -842,32 +1008,46 @@ function Invoke-VMReplication {
         $diskInfos    = @($diskList)
         $targetVmTags = Build-TargetTags -SourceTags $sourceVm.Tags -Prefix '' -ExtraTags $AdditionalTags
         Write-DRAuditEvent -Operation 'Discover OS and data disks and select DR encryption' -ResourceId $sourceVm.Id `
+            -TechnicalAction 'Inventario dischi - disco di sistema, dischi dati e mapping del Disk Encryption Set di destinazione' `
+            -Description "Ho individuato $($diskInfos.Count) dischi da copiare e il Disk Encryption Set '$targetDesName' previsto per cifrare le copie." `
             -Details @{ disks = $diskInfos; sourceDesId = $desSourceId; targetDesName = $targetDesName; targetDesResourceGroup = $targetDesRg
                 targetDiskResourceGroup = $targetDiskRg; diskControllerType = $vmDiskControllerType }
 
         Write-Log ("Stage A complete. VM='$($sourceVm.Name)' Size='$($sourceVm.HardwareProfile.VmSize)' | " +
                    "Disks=$($diskInfos.Count) | ASGs=$($srcAsgIds.Count) | " +
                    "TargetSub='$($targetSub.Name)' | TargetRG='$targetVmRg' | " +
-                   "TargetVNet='$targetVnetName' | TargetDES='$targetDesName'") -VmName $SourceVmName
+                   "TargetVNet='$targetVnetName' | TargetDES='$targetDesName'") -VmName $SourceVmName -Status Succeeded `
+            -TechnicalAction 'Stage A - completamento dell''inventario delle risorse sorgente' `
+            -Description "Ho completato l'inventario della macchina virtuale '$($sourceVm.Name)' e delle sue risorse."
 
         # Stage B: Validate direct managed disk copy before creating target resources
         $currentStage = 'B'
         Set-DRAuditContext -Stage $currentStage
-        Write-Log 'Stage B: Validating direct managed disk copy.' -VmName $SourceVmName
+        Write-Log 'Stage B: Validating direct managed disk copy.' -VmName $SourceVmName -Status Started `
+            -TechnicalAction 'Stage B - verifica della copia diretta per tenant, regione e cifratura' `
+            -Description 'Mi appresto a verificare se posso copiare direttamente i dischi nella destinazione.'
         Set-SubscriptionContext -SubscriptionId $targetSub.Id -FriendlyName $targetSub.Name
 
-        # Get DES first (must exist) to determine target location
-        $des = Invoke-WithRetry -Operation "Get-AzDiskEncryptionSet $targetDesName" -ScriptBlock {
-            Invoke-DRControlOperation 'Get-AzDiskEncryptionSet' @{ ResourceGroupName = $targetDesRg; Name = $targetDesName; DefaultProfile = $script:TargetContext }
+        $des = Find-DRTargetDiskEncryptionSet $desReference $script:TargetContext
+        $desCreateArguments = $null
+        if ($null -eq $des) {
+            $desCreateArguments = Get-DRDiskEncryptionSetCreateArguments $desReference $script:SourceContext $targetSub.Id
+            $targetLocation = $desCreateArguments.Location
+            $targetEncryptionType = $desCreateArguments.EncryptionType
+            Write-DRAuditEvent -Operation 'Plan DR disk encryption set creation' -ResourceId $desReference.Id `
+                -TechnicalAction 'Disk Encryption Set - preparazione di New-AzDiskEncryptionSet con identity, activeKey e regione del primario' `
+                -Description 'Ho letto identita e chiave del Disk Encryption Set primario. Ho pianificato la creazione in ripristino; non ho ancora creato risorse.' `
+                -Details @{ sourceDesId = $desReference.SourceId; location = $targetLocation; encryptionType = $targetEncryptionType }
+        } else {
+            $targetLocation = $des.Location
+            $targetEncryptionType = $des.EncryptionType
+            Write-DRAuditEvent -Operation 'Reuse DR disk encryption set' -ResourceId $desReference.Id `
+                -TechnicalAction 'Disk Encryption Set - riuso della risorsa nel percorso di ripristino calcolato' `
+                -Description "Ho trovato il Disk Encryption Set '$targetDesName' nel gruppo '$targetDesRg'. Lo usero senza modificarlo."
         }
-        if ($null -eq $des) { throw "Target DES '$targetDesName' not found in RG '$targetDesRg'." }
-
-        $targetLocation = $des.Location
-        $targetEncryptionType = [string](Get-OptionalProp -Object $des -PropertyName 'EncryptionType')
-        if ($targetEncryptionType -notin @('EncryptionAtRestWithCustomerKey', 'EncryptionAtRestWithPlatformAndCustomerKeys')) {
-            throw "Target DES '$targetDesName' must specify a supported customer-managed encryption type."
-        }
-        Write-Log "Target location: $targetLocation (from DES). Target RG: '$targetDiskRg' (must pre-exist)." -VmName $SourceVmName
+        Write-Log "Target location: $targetLocation (from DES). Target RG: '$targetDiskRg' (must pre-exist)." -VmName $SourceVmName `
+            -TechnicalAction 'Configurazione destinazione - regione del Disk Encryption Set e Resource Group dei dischi' `
+            -Description "Ho ricavato la regione '$targetLocation' dalla configurazione di cifratura; il gruppo '$targetDiskRg' deve esistere prima della replica."
         $sourceTenantId = [string]$script:SourceContext.Tenant.Id
         $targetTenantId = [string]$script:TargetContext.Tenant.Id
         if ([string]::IsNullOrWhiteSpace($sourceTenantId) -or [string]::IsNullOrWhiteSpace($targetTenantId) -or
@@ -880,7 +1060,9 @@ function Invoke-VMReplication {
                 throw "Direct managed disk copy requires the same region. Source disk '$($disk.Name)' is in '$($disk.SourceLocation)'; target DES is in '$targetLocation'. Cross-region copy is not supported by this workflow."
             }
         }
-        Write-Log 'Stage B complete. Direct copy validated; no snapshots are created or reused.' -VmName $SourceVmName
+        Write-Log 'Stage B complete. Direct copy validated; no snapshots are created or reused.' -VmName $SourceVmName -Status Succeeded `
+            -TechnicalAction 'Copia diretta dei managed disk - verifica di tenant, regione e tipo di cifratura' `
+            -Description 'Ho verificato che la copia diretta dei dischi sia compatibile. Non creo e non riuso snapshot.'
         $prerequisites = Get-DRPrerequisites -VmName $SourceVmName -VmResourceGroup $targetVmRg `
             -VnetResourceGroup $targetVnetRg -VnetName $targetVnetName -SubnetName $targetSubnetName `
             -AsgReferences $asgReferences -NsgReferences $nsgReferences -DesResourceGroup $targetDesRg `
@@ -900,14 +1082,26 @@ function Invoke-VMReplication {
         # Stage C: Create managed disks directly from source managed disks
         $currentStage = 'C'
         Set-DRAuditContext -Stage $currentStage
-        Write-Log 'Stage C: Creating/reusing managed disks directly from source managed disks.' -VmName $SourceVmName
+        Write-Log 'Stage C: Creating/reusing managed disks directly from source managed disks.' -VmName $SourceVmName -Status Started `
+            -TechnicalAction 'Stage C - copia diretta o riuso dei managed disk di destinazione' `
+            -Description 'Mi appresto a copiare i dischi sorgente o a riusare i dischi di ripristino compatibili.'
         Set-SubscriptionContext -SubscriptionId $targetSub.Id -FriendlyName $targetSub.Name
 
         # Verify and log current context
         $currentCtx = Get-AzContext
-        Write-Log "Stage C context verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName
         if ($currentCtx.Subscription.Id -ne $targetSub.Id) {
             throw "Stage C context mismatch! Expected: $($targetSub.Id), Current: $($currentCtx.Subscription.Id)"
+        }
+        Write-Log "Stage C context verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName `
+            -TechnicalAction 'Azure PowerShell - verifica della subscription attiva con Get-AzContext' `
+            -Description "Ho confermato che le operazioni sui dischi useranno la subscription di ripristino '$($currentCtx.Subscription.Name)' ($($currentCtx.Subscription.Id))."
+
+        if ($null -eq $des) {
+            $des = New-DRTargetDiskEncryptionSet $desReference $desCreateArguments $script:TargetContext
+            if ((Normalize $des.Location) -ne (Normalize $targetLocation)) {
+                throw "Target Disk Encryption Set '$($desReference.Id)' is in '$($des.Location)' instead of the validated region '$targetLocation'."
+            }
+            $targetEncryptionType = $des.EncryptionType
         }
 
         $supportsTier                       = (Get-Command New-AzDiskConfig).Parameters.ContainsKey('Tier')
@@ -932,7 +1126,9 @@ function Invoke-VMReplication {
                 }
                 $targetDisksByName[$disk.Name] = $existingDisk
                 [void]$summary.DisksReused.Add($disk.Name)
-                Write-Log "  Disk reused: '$($disk.Name)'. Contents are not refreshed from the source." -VmName $SourceVmName
+                Write-Log "  Disk reused: '$($disk.Name)'. Contents are not refreshed from the source." -VmName $SourceVmName `
+                    -TechnicalAction 'Managed disk - riuso dopo verifica della compatibilita' `
+                    -Description "Ho riusato il disco '$($disk.Name)' senza aggiornare i dati dalla sorgente."
                 continue
             }
 
@@ -957,9 +1153,13 @@ function Invoke-VMReplication {
             }
             $targetDisksByName[$disk.Name] = $newDisk
             [void]$summary.DisksCreated.Add($disk.Name)
-            Write-Log "  Disk created: '$($disk.Name)' directly from '$($disk.SourceDiskId)'." -VmName $SourceVmName
+            Write-Log "  Disk created: '$($disk.Name)' directly from '$($disk.SourceDiskId)'." -VmName $SourceVmName -Status Succeeded `
+                -TechnicalAction 'Azure PowerShell - New-AzDisk (CreateOption Copy)' `
+                -Description "Ho creato il disco '$($disk.Name)' copiando direttamente da '$($disk.SourceDiskId)'."
         }
-        Write-Log "Stage C complete. Disks=$($diskInfos.Count)" -VmName $SourceVmName
+        Write-Log "Stage C complete. Disks=$($diskInfos.Count)" -VmName $SourceVmName -Status Succeeded `
+            -TechnicalAction 'Stage C - verifica del completamento di copia o riuso dei managed disk' `
+            -Description "Ho preparato $($diskInfos.Count) dischi di ripristino."
 
         # Upload Stage C log
         Upload-StageLog -VmName $SourceVmName -StageId 'C' -StageDescription 'Disks' -Failed $false `
@@ -969,44 +1169,60 @@ function Invoke-VMReplication {
         # ── Stage D: Create target NIC + VM ─────────────────────────────────────
         $currentStage = 'D'
         Set-DRAuditContext -Stage $currentStage
-        Write-Log 'Stage D: Creating/reusing NIC and VM.' -VmName $SourceVmName
+        Write-Log 'Stage D: Creating/reusing NIC and VM.' -VmName $SourceVmName -Status Started `
+            -TechnicalAction 'Stage D - provisioning o riuso di interfaccia di rete e VM' `
+            -Description 'Mi appresto a creare o riusare la scheda di rete e la macchina virtuale di ripristino.'
         Set-SubscriptionContext -SubscriptionId $targetSub.Id -FriendlyName $targetSub.Name
 
         # Verify and log current context
         $currentCtx = Get-AzContext
-        Write-Log "Stage D context verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName
         if ($currentCtx.Subscription.Id -ne $targetSub.Id) {
             throw "Stage D context mismatch! Expected: $($targetSub.Id), Current: $($currentCtx.Subscription.Id)"
         }
+        Write-Log "Stage D context verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName `
+            -TechnicalAction 'Azure PowerShell - verifica della subscription attiva con Get-AzContext' `
+            -Description "Ho confermato la subscription di ripristino '$($currentCtx.Subscription.Name)' ($($currentCtx.Subscription.Id)) per rete e macchina virtuale."
 
         # Target VM resource group must pre-exist (operations will fail if it doesn't)
-        Write-Log "Target VM RG: '$targetVmRg' (must pre-exist in subscription '$($targetSub.Name)')." -VmName $SourceVmName
+        Write-Log "Target VM RG: '$targetVmRg' (must pre-exist in subscription '$($targetSub.Name)')." -VmName $SourceVmName `
+            -TechnicalAction 'Configurazione destinazione - Resource Group della macchina virtuale' `
+            -Description "Ho selezionato il gruppo esistente '$targetVmRg' nella subscription '$($targetSub.Name)' per la macchina virtuale."
 
         # Re-establish target subscription context before VNet lookup
-        Write-Log "Re-establishing target subscription context before VNet lookup." -VmName $SourceVmName
+        Write-Log "Re-establishing target subscription context before VNet lookup." -VmName $SourceVmName -Status Started `
+            -TechnicalAction 'Azure PowerShell - Set-AzContext (subscription di ripristino)' `
+            -Description 'Mi appresto a selezionare la subscription di ripristino prima di usare la subnet di destinazione.'
         Set-SubscriptionContext -SubscriptionId $targetSub.Id -FriendlyName $targetSub.Name
         $currentCtx = Get-AzContext
-        Write-Log "Context before VNet lookup verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName
         if ($currentCtx.Subscription.Id -ne $targetSub.Id) {
             throw "Context mismatch before VNet lookup! Expected: $($targetSub.Id), Current: $($currentCtx.Subscription.Id)"
         }
+        Write-Log "Context before VNet lookup verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName `
+            -TechnicalAction 'Azure PowerShell - verifica della subscription attiva con Get-AzContext' `
+            -Description "Ho verificato che '$($currentCtx.Subscription.Name)' ($($currentCtx.Subscription.Id)) sia la subscription attiva per la rete di ripristino."
 
         $targetSubnet = $prerequisites.Subnet
 
         # Log the subnet ID to verify it contains correct subscription
-        Write-Log "Target subnet ID: $($targetSubnet.Id)" -VmName $SourceVmName
+        Write-Log "Target subnet ID: $($targetSubnet.Id)" -VmName $SourceVmName `
+            -TechnicalAction 'Configurazione rete - selezione della subnet di destinazione verificata nel preflight' `
+            -Description "Ho individuato la subnet in cui collegare la macchina virtuale: $($targetSubnet.Id)."
 
         $targetVmName  = [string]$sourceVm.Name
         $targetNicName = "$targetVmName-nic"
 
         # Re-establish target subscription context before ASG lookup
-        Write-Log "Re-establishing target subscription context before ASG and NIC operations." -VmName $SourceVmName
+        Write-Log "Re-establishing target subscription context before ASG and NIC operations." -VmName $SourceVmName -Status Started `
+            -TechnicalAction 'Azure PowerShell - Set-AzContext (prima di operare sull''interfaccia di rete)' `
+            -Description 'Mi appresto a selezionare la subscription di ripristino per la scheda di rete e i relativi gruppi di sicurezza.'
         Set-SubscriptionContext -SubscriptionId $targetSub.Id -FriendlyName $targetSub.Name
         $currentCtx = Get-AzContext
-        Write-Log "Context before ASG/NIC operations verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName
         if ($currentCtx.Subscription.Id -ne $targetSub.Id) {
             throw "Context mismatch before ASG/NIC operations! Expected: $($targetSub.Id), Current: $($currentCtx.Subscription.Id)"
         }
+        Write-Log "Context before ASG/NIC operations verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName `
+            -TechnicalAction 'Azure PowerShell - verifica della subscription attiva con Get-AzContext' `
+            -Description "Ho confermato che la scheda di rete usera la subscription '$($currentCtx.Subscription.Name)' ($($currentCtx.Subscription.Id))."
 
         # NIC - re-verify context before Get to prevent context drift
         Set-SubscriptionContext -SubscriptionId $targetSub.Id -FriendlyName $targetSub.Name
@@ -1027,7 +1243,9 @@ function Invoke-VMReplication {
                         ForEach-Object { $prerequisites.AsgsBySourceId[[string]$_.Id] })
                     if ($asgIds.Count -gt 0) { $ipCfgArgs['ApplicationSecurityGroupId'] = $asgIds }
                     New-AzNetworkInterfaceIpConfig @ipCfgArgs -ErrorAction Stop
-                    Write-Log "Target IP configuration '$($sourceIp.Name)' will use '$($sourceIp.PrivateIpAddress)' statically on '$($targetSubnet.Id)'." -VmName $SourceVmName
+                    Write-Log "Target IP configuration '$($sourceIp.Name)' will use '$($sourceIp.PrivateIpAddress)' statically on '$($targetSubnet.Id)'." -VmName $SourceVmName `
+                        -TechnicalAction 'Azure PowerShell - New-AzNetworkInterfaceIpConfig (configurazione locale, non applicata)' `
+                        -Description "Ho preparato la configurazione '$($sourceIp.Name)' con l'indirizzo privato statico '$($sourceIp.PrivateIpAddress)' per la subnet '$($targetSubnet.Id)'."
                 }
             )
             $nicArguments = @{
@@ -1042,7 +1260,9 @@ function Invoke-VMReplication {
                 Invoke-DRControlOperation 'New-AzNetworkInterface' $nicArguments
             }
             [void]$summary.NicsCreated.Add($targetNicName)
-            Write-Log "Created NIC '$targetNicName' in RG '$targetNicRg' with $($ipConfigurations.Count) IP configuration(s)." -VmName $SourceVmName
+            Write-Log "Created NIC '$targetNicName' in RG '$targetNicRg' with $($ipConfigurations.Count) IP configuration(s)." -VmName $SourceVmName -Status Succeeded `
+                -TechnicalAction 'Azure PowerShell - New-AzNetworkInterface (provisioning della scheda di rete)' `
+                -Description "Ho creato la scheda '$targetNicName' nel gruppo '$targetNicRg' con $($ipConfigurations.Count) configurazioni di indirizzi."
         }
         else {
             foreach ($sourceIp in $sourceNic.IpConfigurations) {
@@ -1058,13 +1278,19 @@ function Invoke-VMReplication {
                     ForEach-Object { $prerequisites.AsgsBySourceId[[string]$_.Id] })
                 $existingAsgs = @(@(Get-OptionalProp $existingIp 'ApplicationSecurityGroups') | Where-Object { $_ } | ForEach-Object { $_.Id })
                 if (-not (Compare-StringArrays $existingAsgs $expectedAsgs)) {
-                    Write-Log "Reused NIC '$targetNicName' IP '$($sourceIp.Name)' has different ASG memberships. External security configuration is not reconciled; manual review is required." 'WARN' -VmName $SourceVmName
+                    Write-Log "Reused NIC '$targetNicName' IP '$($sourceIp.Name)' has different ASG memberships. External security configuration is not reconciled; manual review is required." 'WARN' -VmName $SourceVmName -Status Warning `
+                        -TechnicalAction 'Interfaccia di rete esistente - confronto delle associazioni agli Application Security Group' `
+                        -Description "Ho rilevato gruppi di sicurezza diversi dal previsto nella configurazione '$($sourceIp.Name)' della scheda '$targetNicName'. Non li ho modificati; occorre una verifica manuale."
                 }
             }
             [void]$summary.NicsReused.Add($targetNicName)
-            Write-Log "Reused NIC '$targetNicName' in RG '$targetNicRg'; existing external settings were retained." -VmName $SourceVmName
+            Write-Log "Reused NIC '$targetNicName' in RG '$targetNicRg'; existing external settings were retained." -VmName $SourceVmName `
+                -TechnicalAction 'Interfaccia di rete - riuso dopo verifica di subnet e indirizzi privati' `
+                -Description "Ho riusato la scheda '$targetNicName' nel gruppo '$targetNicRg' senza cambiare la configurazione esterna."
         }
-        Write-DRAuditEvent -Operation 'Select target NIC configuration' -ResourceId $targetNic.Id -Details @{
+        Write-DRAuditEvent -Operation 'Select target NIC configuration' -ResourceId $targetNic.Id `
+            -TechnicalAction 'Interfaccia di rete di destinazione - mapping indirizzi, subnet e riferimenti applicati' `
+            -Description 'Ho registrato indirizzi e collegamenti della scheda di rete selezionata per il ripristino.' -Details @{
             sourceNicId = $sourceNic.Id; targetNicId = $targetNic.Id
             sourceIpConfigurations = $sourceIpDetails; created = $summary.NicsCreated.Contains($targetNicName)
             expectedNicNetworkSecurityGroupId = $(if ($sourceNicNsg) { $prerequisites.NsgsBySourceId[[string]$sourceNicNsg.Id] } else { $null })
@@ -1091,17 +1317,23 @@ function Invoke-VMReplication {
                 throw "Existing VM '$targetVmName' is attached to a different NIC. Review the existing topology before retrying; no VM attachment is overwritten."
             }
             [void]$summary.VmsReused.Add($targetVmName)
-            Write-Log "Reused VM '$targetVmName'." -VmName $SourceVmName
+            Write-Log "Reused VM '$targetVmName'." -VmName $SourceVmName `
+                -TechnicalAction 'Macchina virtuale - riuso dopo verifica di dimensione, disco di sistema e scheda di rete' `
+                -Description "Ho riusato la macchina virtuale '$targetVmName' senza sostituirla."
         }
         else {
             # Re-establish target subscription context before VM creation
-            Write-Log "Re-establishing target subscription context before VM creation." -VmName $SourceVmName
+            Write-Log "Re-establishing target subscription context before VM creation." -VmName $SourceVmName -Status Started `
+                -TechnicalAction 'Azure PowerShell - Set-AzContext (prima di New-AzVM)' `
+                -Description 'Mi appresto a selezionare la subscription di ripristino prima di creare la macchina virtuale.'
             Set-SubscriptionContext -SubscriptionId $targetSub.Id -FriendlyName $targetSub.Name
             $currentCtx = Get-AzContext
-            Write-Log "Context before VM creation verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName
             if ($currentCtx.Subscription.Id -ne $targetSub.Id) {
                 throw "Context mismatch before VM creation! Expected: $($targetSub.Id), Current: $($currentCtx.Subscription.Id)"
             }
+            Write-Log "Context before VM creation verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName `
+                -TechnicalAction 'Azure PowerShell - verifica della subscription attiva con Get-AzContext' `
+                -Description "Ho confermato che la macchina virtuale verra creata nella subscription '$($currentCtx.Subscription.Name)' ($($currentCtx.Subscription.Id))."
 
             $vmArguments = @{ VMName = $targetVmName; VMSize = $sourceVm.HardwareProfile.VmSize; ErrorAction = 'Stop' }
             if ($vmDiskControllerType) { $vmArguments['DiskControllerType'] = $vmDiskControllerType }
@@ -1133,7 +1365,7 @@ function Invoke-VMReplication {
             } | Out-Null
 
             [void]$summary.VmsCreated.Add($targetVmName)
-            Write-Log "Created VM '$targetVmName'." -VmName $SourceVmName
+            Write-Log "Created VM '$targetVmName'." -VmName $SourceVmName -ArchiveOnly
         }
 
         # Upload Stage D log
@@ -1142,21 +1374,26 @@ function Invoke-VMReplication {
         $script:LogBuffer = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
 
         # Stage E preserves every association without removing existing pools.
+        Set-DRAuditContext -Stage E
         if ($loadBalancerReferences.Count -gt 0) {
             $currentStage = 'E'
-            Set-DRAuditContext -Stage $currentStage
-            Write-Log 'Stage E: Attaching all source NIC IP configurations to their DR backend pools.' -VmName $SourceVmName
+            Write-Log 'Stage E: Attaching all source NIC IP configurations to their DR backend pools.' -VmName $SourceVmName -Status Started `
+                -TechnicalAction 'Stage E - associazione delle configurazioni IP ai backend pool di Azure Load Balancer' `
+                -Description 'Mi appresto a collegare la scheda di rete ai gruppi di destinazione previsti per distribuire il traffico.'
             Set-SubscriptionContext -SubscriptionId $targetSub.Id -FriendlyName $targetSub.Name
 
             # Verify and log current context
             $currentCtx = Get-AzContext
-            Write-Log "Stage E context verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName
             if ($currentCtx.Subscription.Id -ne $targetSub.Id) {
                 throw "Stage E context mismatch! Expected: $($targetSub.Id), Current: $($currentCtx.Subscription.Id)"
             }
+            Write-Log "Stage E context verified: $($currentCtx.Subscription.Name) ($($currentCtx.Subscription.Id))" -VmName $SourceVmName `
+                -TechnicalAction 'Azure PowerShell - verifica della subscription attiva con Get-AzContext' `
+                -Description "Ho confermato la subscription '$($currentCtx.Subscription.Name)' ($($currentCtx.Subscription.Id)) per i collegamenti al Load Balancer."
 
             # Refresh NIC after VM creation
-            $targetNic = Invoke-WithRetry -Operation "Refresh NIC $targetNicName" -ScriptBlock {
+            $targetNic = Invoke-WithRetry -Operation "Refresh NIC $targetNicName" `
+                -TechnicalAction "Azure PowerShell - Get-AzNetworkInterface $targetNicName" -ScriptBlock {
                 Invoke-DRControlOperation 'Get-AzNetworkInterface' @{
                     ResourceGroupName = $targetNicRg; Name = $targetNicName; DefaultProfile = $script:TargetContext
                 }
@@ -1172,12 +1409,16 @@ function Invoke-VMReplication {
                     $description = "$targetNicName/$($ip.Name)->$($pool.Name)"
                     if ($currentIds -contains $pool.Id) {
                         [void]$summary.BackendPoolAlreadyMember.Add($description)
-                        Write-Log "NIC '$($targetNic.Id)' IP '$($ip.Name)' is already in pool '$($pool.Id)'." -VmName $SourceVmName
+                        Write-Log "NIC '$($targetNic.Id)' IP '$($ip.Name)' is already in pool '$($pool.Id)'." -VmName $SourceVmName `
+                            -TechnicalAction 'Azure Load Balancer - verifica di un''associazione esistente al backend pool' `
+                            -Description "Ho trovato la configurazione '$($ip.Name)' gia associata al pool '$($pool.Id)'. Non ho aggiunto duplicati."
                     } else {
                         $existingPools = @(@(Get-OptionalProp $ip 'LoadBalancerBackendAddressPools') | Where-Object { $_ })
                         $ip.LoadBalancerBackendAddressPools = $existingPools + @($pool)
                         $attachments.Add(@{ ipName = $ip.Name; poolId = $pool.Id; description = $description })
-                        Write-Log "Planned association from source pool '$($poolReference.SourceId)' to '$($pool.Id)' on NIC IP '$($ip.Name)'." -VmName $SourceVmName
+                        Write-Log "Planned association from source pool '$($poolReference.SourceId)' to '$($pool.Id)' on NIC IP '$($ip.Name)'." -VmName $SourceVmName -Status InProgress `
+                            -TechnicalAction 'Azure Load Balancer - preparazione del mapping IP configuration / backend pool' `
+                            -Description "Sto preparando il collegamento tra la configurazione '$($ip.Name)' e il pool '$($pool.Id)'. Non ho ancora aggiornato la scheda in Azure."
                     }
                 }
             }
@@ -1196,11 +1437,15 @@ function Invoke-VMReplication {
                     $verifiedIds = @($verifiedIp.LoadBalancerBackendAddressPools | ForEach-Object { $_.Id })
                     if ($verifiedIds -notcontains $attachment.poolId) { throw "NIC '$($verifyNic.Id)' did not retain pool '$($attachment.poolId)'." }
                     [void]$summary.BackendPoolAttached.Add($attachment.description)
-                    Write-Log "Verified backend association '$($verifyNic.Id)/ipConfigurations/$($attachment.ipName)' -> '$($attachment.poolId)'." -VmName $SourceVmName
+                    Write-Log "Verified backend association '$($verifyNic.Id)/ipConfigurations/$($attachment.ipName)' -> '$($attachment.poolId)'." -VmName $SourceVmName -Status Succeeded `
+                        -TechnicalAction 'Azure Load Balancer - verifica del backend pool dopo rilettura della scheda con Get-AzNetworkInterface' `
+                        -Description "Ho verificato in Azure il collegamento della configurazione '$($attachment.ipName)' al pool '$($attachment.poolId)'."
                 }
             }
         } else {
-            Write-Log 'Stage E: Skipped (source VM has no load balancer).' -VmName $SourceVmName
+            Write-Log 'Stage E: Skipped (source VM has no load balancer).' -VmName $SourceVmName -Status Skipped `
+                -TechnicalAction 'Stage E - associazione a un backend pool di Azure Load Balancer' `
+                -Description 'Non ho configurato collegamenti al Load Balancer: non ho trovato associazioni sulla macchina virtuale sorgente.'
         }
 
         # Upload Stage E log
@@ -1209,7 +1454,10 @@ function Invoke-VMReplication {
         $script:LogBuffer = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
 
         # ── Completed ────────────────────────────────────────────────────────────
-        Write-Log 'Replication completed successfully.' -VmName $SourceVmName
+        Set-DRAuditContext -Stage Completed
+        Write-Log 'Replication completed successfully.' -VmName $SourceVmName -Status Succeeded `
+            -TechnicalAction 'Replica DR della VM - completamento dei passaggi previsti' `
+            -Description 'Ho completato la replica di questa macchina virtuale.'
 
         # Upload completion marker log
         Upload-StageLog -VmName $SourceVmName -StageId 'Completed' -StageDescription 'Success' -Failed $false `
@@ -1232,8 +1480,17 @@ function Invoke-VMReplication {
     }
     catch {
         $hint = Get-RbacHint -Exception $_.Exception
-        if ($hint) { Write-Log $hint 'WARN' -VmName $SourceVmName }
-        Write-Log "Replication FAILED: $($_.Exception.Message)" 'ERROR' -VmName $SourceVmName
+        if ($hint) {
+            Write-Log $hint 'WARN' -VmName $SourceVmName -Status Warning `
+                -TechnicalAction 'Diagnostica Azure RBAC - verifica dei ruoli della Managed Identity' `
+                -Description 'Ho rilevato un errore di autorizzazione. Controllare i ruoli della Managed Identity con cui ho eseguito la chiamata.'
+        }
+        $action = if ($PreflightOnly) { "Preflight DR della VM - errore nel passaggio $currentStage" }
+            else { "Replica DR della VM - errore nel passaggio $currentStage" }
+        $description = if ($PreflightOnly) { 'Non ho potuto completare la verifica dei prerequisiti per questa macchina virtuale.' }
+            else { 'Non ho potuto completare la replica di questa macchina virtuale.' }
+        Write-Log "Replication FAILED: $($_.Exception.Message)" 'ERROR' -VmName $SourceVmName -Status Failed `
+            -TechnicalAction $action -Description $description
         $result.Status     = 'Failed'
         $result.Error      = Protect-DRAuditText $_.Exception.Message
         $result.LogEntries = @($script:LogBuffer)

@@ -43,8 +43,8 @@ Un Private Endpoint collega un servizio a un indirizzo privato della rete Azure.
 | Operatore che verifica le risorse. | Lettura dei gruppi/subscription sorgenti e DR. I ruoli delle identita della Function non vengono automaticamente attribuiti alla persona. |
 | UAMI sorgente/storage. | Una User-Assigned Managed Identity (UAMI) e un'identita Azure gestita senza password. Questa identita legge il primario e ha Storage Blob Data Owner, Storage Queue Data Contributor e Storage Table Data Contributor sullo storage; invia telemetria con Monitoring Metrics Publisher. |
 | UAMI DR. | Contributor sui gruppi workload DR, permessi di rete/cifratura necessari e Disk Backup Reader sui dischi/gruppi primari. Il solo Reader dell'altra identita non basta alla copia. |
-| Prerequisiti DR. | Gruppi distinti di VM, NIC e networking; rete/subnet, Application Security Group (ASG), che raggruppano le NIC, Network Security Group (NSG), che filtra il traffico, e Disk Encryption Set (DES), che seleziona la chiave dei dischi, esistenti. Devono esistere tutti i Load Balancer e i backend pool richiesti dalle configurazioni IP della NIC primaria. |
-| Cifratura e regione. | Chiave e identita DES autorizzate; source e target nello stesso tenant Microsoft Entra e dischi nella stessa regione. La copia diretta non realizza DR geografico. |
+| Prerequisiti DR. | Predisporre i gruppi di VM, NIC, rete e Disk Encryption Set (DES), cioe la risorsa che seleziona la chiave per i dischi. Devono esistere rete/subnet, Application Security Group (ASG), Network Security Group (NSG), Load Balancer e backend pool richiesti dalla macchina virtuale sorgente. |
+| Cifratura e regione. | Se il DES di ripristino esiste nel percorso calcolato, la Function lo riusa. In caso di assenza accertata lo crea dopo tutti i controlli, con la stessa identita e chiave versionata del primario. Verificare [i ruoli necessari e i vincoli del Key Vault](../README.md#quali-autorizzazioni-e-prerequisiti-verificare). Origine e destinazione condividono tenant e regione; la copia diretta non realizza DR geografico. |
 
 Per upload bastano i permessi dati necessari sul container CSV; per leggere log/sessioni servono i relativi permessi dati di lettura. Il ruolo Contributor sulla Function non concede automaticamente accesso ai contenuti Blob. Non assegnare ruoli piu ampi soltanto per velocizzare il test: seguire la [matrice completa](../README.md#quali-autorizzazioni-e-prerequisiti-verificare).
 
@@ -386,9 +386,32 @@ az storage blob list --subscription $HostingSubscription --account-name $Storage
 if ($LASTEXITCODE -ne 0) { throw 'Elenco della cronologia operazioni non disponibile.' }
 ```
 
-I file `Invoke-DRReplication-<runId>.log`, `Process-DRSession-<runId>.log` e `Get-DRStatus-<runId>.log` contengono le azioni Azure, i relativi esiti e la configurazione rilevata. Non sono un nuovo formato del report cliente. Un errore di accodamento resta un 503: leggere il dettaglio tecnico e correggere rete, coda o ruoli prima di ritentare con lo stesso identificativo.
+I file `Invoke-DRReplication-<runId>.log`, `Process-DRSession-<runId>.log` e `Get-DRStatus-<runId>.log` contengono le azioni Azure, i relativi esiti e la configurazione rilevata. Il `runId`, identificativo della singola esecuzione della Function, associa il messaggio operativo al file di audit corrispondente. Non sono un nuovo formato del report cliente. Un errore di accodamento resta un 503: leggere il dettaglio tecnico e correggere rete, coda o ruoli prima di ritentare con lo stesso identificativo.
 
-Per diagnosi del processo, in Application Insights interrogare le tracce sostituendo il valore:
+Per leggere i log operativi della sessione in Log Analytics, sostituire `<sessionId-del-test>` con l'identificativo usato nella richiesta:
+
+```kusto
+let sessionId = "<sessionId-del-test>";
+FunctionAppLogs
+| where TimeGenerated > ago(2h)
+| where Message contains strcat("sessionId=", sessionId)
+| project TimeGenerated, FunctionName, Level, Message
+| order by TimeGenerated asc
+```
+
+Il messaggio descrive in prima persona cosa sto per fare, cosa sto facendo o cosa ho fatto, poi indica l'operazione esatta. Per esempio (contesto abbreviato):
+
+```text
+[Prima di iniziare] Get-DRStatus: Mi appresto a salvare il file di audit di questa esecuzione per consultazioni successive. | Azione tecnica: Azure Blob Storage - Put Blob (HTTP PUT)
+[Completata] Get-DRStatus: Ho salvato il file di audit di questa esecuzione per consultazioni successive. | Azione tecnica: Azure Blob Storage - Put Blob (HTTP PUT) | Stato HTTP: 201
+[In corso] Process-DRSession: Sto preparando la verifica dei prerequisiti: ho caricato il piano per 4 macchine virtuali. In questa fase non creo risorse da replicare. | Azione tecnica: Preflight DR - preparazione dei controlli di esistenza e accesso
+```
+
+Il salvataggio con `Put Blob` in questo esempio conserva il file di audit: non cambia lo stato della sessione e non avvia una replica. I messaggi di errore applicativi riportano la causa originale, con le credenziali mascherate. I messaggi del runtime mantengono il formato nativo. Per risalire al dettaglio strutturato, aprire il file corrispondente nel container log. Consultare lo [schema di FunctionAppLogs su Microsoft Learn](https://learn.microsoft.com/azure/azure-monitor/reference/tables/functionapplogs).
+
+Per una prova del DES in un laboratorio isolato, verificare tre sessioni distinte: con un altro prerequisito mancante non deve essere creato il DES; con tutti i prerequisiti e il target assente, `New-AzDiskEncryptionSet` deve mostrare «Mi appresto a creare» e, dopo la conferma Azure, «Ho creato»; con il target presente, i log devono indicare il riuso e non contenere una chiamata di creazione. Confrontare direttamente in Azure il percorso del DES, l'identificativo dell'identita assegnata e l'URL della versione della chiave con quelli del primario. Non eliminare un DES reale per simulare l'assenza.
+
+Per consultare le stesse descrizioni nelle tracce di Application Insights, sostituire il valore:
 
 ```kusto
 traces

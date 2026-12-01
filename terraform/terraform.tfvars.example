@@ -14,6 +14,8 @@ target_name_suffix             = "-DR"
 # target_resource_group_suffix = "-RECOVERY"
 # Uncomment to override only the target Disk Encryption Set name suffix. Use "" for no suffix.
 # target_des_name_suffix = "-BOLLA"
+# Uncomment to override only the target Disk Encryption Set Resource Group suffix. Use "" to keep the source group name in DR.
+# target_des_rg_suffix = ""
 
 resource_names = {
 	virtual_network                         = "vnet-client-functions"

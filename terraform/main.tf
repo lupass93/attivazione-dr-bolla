@@ -216,7 +216,7 @@ resource "azurerm_function_app_flex_consumption" "hosting" {
     TARGET_LB_NAME_SUFFIX                     = var.target_name_suffix
     TARGET_LB_RG_SUFFIX                       = var.target_name_suffix
     TARGET_DES_NAME_SUFFIX                    = var.target_des_name_suffix == null ? var.target_name_suffix : var.target_des_name_suffix
-    TARGET_DES_RG_SUFFIX                      = var.target_name_suffix
+    TARGET_DES_RG_SUFFIX                      = var.target_des_rg_suffix == null ? var.target_name_suffix : var.target_des_rg_suffix
     TARGET_ASG_NAME_SUFFIX                    = var.target_name_suffix
   }
 

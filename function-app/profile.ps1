@@ -14,11 +14,15 @@ if ($env:MSI_SECRET -or $env:IDENTITY_ENDPOINT) {
         # AZURE_CLIENT_ID selects the user-assigned identity; without it the token endpoint uses the system-assigned one.
         $connectArgs = @{ Identity = $true; AccountId = $env:SOURCE_IDENTITY_CLIENT_ID; SkipContextPopulation = $true }
         Invoke-DRAzureOperation -Operation 'Connect-AzAccount (host startup)' -Plane Identity `
+            -TechnicalAction 'Azure PowerShell - Connect-AzAccount (Managed Identity all''avvio)' `
+            -Messages (New-DRAuditActionMessages 'effettuare' 'effettuato' 'l''accesso ad Azure con la Managed Identity configurata.') `
             -ResourceId "/subscriptions/$env:HOSTING_SUBSCRIPTION_ID" -IdentityClientId $env:SOURCE_IDENTITY_CLIENT_ID `
             -ScriptBlock { Connect-AzAccount @connectArgs | Out-Null } | Out-Null
     }
     catch {
         Write-DRAuditEvent -Operation 'Authenticate host startup' -Plane Identity -Status Failed `
+            -TechnicalAction 'Avvio della Function App - autenticazione Azure tramite Managed Identity' `
+            -Description 'Non ho potuto autenticarmi ad Azure durante l''avvio.' `
             -IdentityClientId $env:SOURCE_IDENTITY_CLIENT_ID -ErrorMessage $_.Exception.Message
     }
 }

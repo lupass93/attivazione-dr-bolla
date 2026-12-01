@@ -34,9 +34,16 @@ try {
         Headers = @{ 'Content-Type' = 'application/json'; Location = $statusUrl; 'Retry-After' = '5' }
         Body = ($response | ConvertTo-Json -Depth 20)
     })
+    $description = if ($code -eq [HttpStatusCode]::Accepted) {
+        'Ho preso in carico la richiesta. L''esito del ripristino non e ancora confermato. Usare Get-DRStatus per seguirne l''avanzamento.'
+    } else { 'Ho preparato la risposta con l''esito gia registrato, senza avviare una nuova replica.' }
+    Write-DRAuditEvent -Operation 'Submit DR session' -Status Succeeded -Description $description `
+        -TechnicalAction "Invoke-DRReplication - risposta della richiesta di ripristino (HTTP $([int]$code))"
 }
 catch {
-    Write-DRAuditEvent -Operation 'Submit DR session' -Status Failed -ErrorMessage $_.Exception.Message
+    Write-DRAuditEvent -Operation 'Submit DR session' -Status Failed -ErrorMessage $_.Exception.Message `
+        -TechnicalAction 'Invoke-DRReplication - validazione, registrazione e accodamento della richiesta' `
+        -Description 'Non ho potuto completare la presa in carico della richiesta di ripristino.'
     $code = if ($_.Exception.Data.Contains('HttpStatusCode')) { [int]$_.Exception.Data['HttpStatusCode'] } else { 503 }
     $message = if ($_.Exception.Data.Contains('HttpStatusCode')) { $_.Exception.Message } else { 'DR submission is unavailable. Consult the Function logs and retry the same sessionId.' }
     Push-OutputBinding -Name Response -Value ([HttpResponseContext]@{

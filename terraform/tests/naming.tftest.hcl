@@ -382,6 +382,60 @@ run "invalid_des_name_suffix_is_rejected" {
   expect_failures = [var.target_des_name_suffix]
 }
 
+run "des_group_suffix_does_not_change_other_suffixes" {
+  command = plan
+
+  variables {
+    target_des_rg_suffix         = "-KEYS"
+    target_des_name_suffix       = "-BOLLA"
+    target_resource_group_suffix = "-RECOVERY"
+    target_name_suffix           = "-MS-DR"
+    target_subscription_suffix   = "-DR"
+  }
+
+  assert {
+    condition = alltrue([
+      for setting, suffix in {
+        TARGET_DES_RG_SUFFIX         = "-KEYS"
+        TARGET_DES_NAME_SUFFIX       = "-BOLLA"
+        TARGET_RESOURCE_GROUP_SUFFIX = "-RECOVERY"
+        TARGET_SUBSCRIPTION_SUFFIX   = "-DR"
+        TARGET_VNET_NAME_SUFFIX      = "-MS-DR"
+        TARGET_VNET_RG_SUFFIX        = "-MS-DR"
+        TARGET_LB_NAME_SUFFIX        = "-MS-DR"
+        TARGET_LB_RG_SUFFIX          = "-MS-DR"
+        TARGET_ASG_NAME_SUFFIX       = "-MS-DR"
+      } : azurerm_function_app_flex_consumption.hosting.app_settings[setting] == suffix
+    ])
+    error_message = "Overriding the Disk Encryption Set Resource Group must not affect its name or any other target suffix."
+  }
+}
+
+run "empty_des_group_suffix_preserves_the_source_group_name" {
+  command = plan
+
+  variables {
+    target_des_rg_suffix = ""
+    target_name_suffix   = "-MS-DR"
+  }
+
+  assert {
+    condition = (
+      azurerm_function_app_flex_consumption.hosting.app_settings["TARGET_DES_RG_SUFFIX"] == "" &&
+      azurerm_function_app_flex_consumption.hosting.app_settings["TARGET_DES_NAME_SUFFIX"] == "-MS-DR"
+    )
+    error_message = "An explicit empty Disk Encryption Set Resource Group suffix must not inherit the general suffix or clear the name suffix."
+  }
+}
+
+run "padded_des_group_suffix_is_rejected" {
+  command = plan
+  variables {
+    target_des_rg_suffix = " -KEYS "
+  }
+  expect_failures = [var.target_des_rg_suffix]
+}
+
 run "unknown_naming_key_is_rejected" {
   command = plan
   variables {

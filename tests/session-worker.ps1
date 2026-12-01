@@ -20,14 +20,63 @@ Assert-Test ((Get-DRSessionState $global:TestClient $nativeId).Value.status -eq 
 $id2 = '33333333-3333-4333-8333-333333333333'
 Set-TestCsv "Criticita,Acronimo,SourceSubscription,SourceResourceGroup,SourceVmName`nSistemico (2h),APP01,source-a,rg-web,vm-one`nSistemico (2h),APP02,source-b,rg-web,vm-two"
 Invoke-TestSubmission @{ sessionId = $id2; csvBlobPath = 'vms.csv' } | Out-Null
+$preflightError = @"
+Operation 'Get-AzDiskEncryptionSet des-test' failed after 1 attempt(s). Error: Resource group 'rg-shared-dr' could not be found.
+ErrorCode: ResourceGroupNotFound
+ErrorMessage: Resource group 'rg-shared-dr' could not be found.
+ErrorTarget:
+StatusCode: 404
+ReasonPhrase: Not Found
+OperationID : dddddddd-dddd-4ddd-8ddd-dddddddddddd
+"@
 $global:PreflightFailures = @('vm-two')
+$global:CoreFailureErrors['vm-two'] = $preflightError
 $before = $global:CoreCalls.Count
+$preflightFailure = $null
 try { Invoke-TestWorker $id2; throw 'Expected preflight failure.' }
-catch { if ($_.Exception.Message -notlike '*preflight failed*') { throw } }
+catch {
+    if ($_.Exception.Message -notlike '*preflight failed*') { throw }
+    $preflightFailure = $_.Exception.Message
+}
 $state = (Get-DRSessionState $global:TestClient $id2).Value
 Assert-Test ($state.status -eq 'FAILED' -and $state.phase -eq 'Preflight') 'Preflight failure must be persisted.'
 Assert-Test (@($global:CoreCalls | Select-Object -Skip $before | Where-Object preflight -eq $false).Count -eq 0) 'A failed preflight must cause zero workload writes.'
-Assert-Test ($state.results[0].status -eq 'NOT_STARTED' -and $state.results[1].error -like '*ASG*') 'Missing prerequisites must identify the failing VM and keep others not started.'
+Assert-Test ($state.results[0].status -eq 'NOT_STARTED' -and $state.results[1].error -ceq $preflightError) 'Missing prerequisites must identify the failing VM and keep others not started.'
+Assert-Test ($preflightFailure.Contains($preflightError)) 'The preflight exception must preserve the complete multiline Azure error exposed by session status.'
+Assert-Test ($preflightFailure.Contains("VM 'vm-two' (source subscription 'source-b', resource group 'rg-web')")) 'The exception must associate the original error with its complete source VM identity.'
+$failureAudit = @(Get-DRAuditEntries | ForEach-Object { ($_ -split ' AUDIT ', 2)[1] | ConvertFrom-Json } |
+    Where-Object { $_.operation -eq 'Process queued DR session' -and $_.status -eq 'Failed' })
+Assert-Test ($failureAudit.Count -eq 1 -and $failureAudit[0].error -ceq $preflightFailure) 'The worker audit and terminating exception must carry the same failure details.'
+
+$multipleId = '55555555-5555-4555-8555-555555555555'
+Invoke-TestSubmission @{ sessionId = $multipleId; csvBlobPath = 'vms.csv' } | Out-Null
+$global:PreflightFailures = @('vm-one', 'vm-two')
+$multipleFailure = $null
+try { Invoke-TestWorker $multipleId; throw 'Expected multiple preflight failures.' }
+catch {
+    if ($_.Exception.Message -notlike '*preflight failed*') { throw }
+    $multipleFailure = $_.Exception.Message
+}
+Assert-Test ($multipleFailure.Contains("VM 'vm-one' (source subscription 'source-a', resource group 'rg-web'): Required ASG is missing.") -and
+    $multipleFailure.Contains("VM 'vm-two' (source subscription 'source-b', resource group 'rg-web'): $preflightError")) 'A session exception must retain every failed VM and its own error, not only the first or last failure.'
+
+$replicationId = '66666666-6666-4666-8666-666666666666'
+$global:PreflightFailures = @()
+$global:ReplicationFailures = @('vm-one')
+$replicationError = "Operation 'New-AzDisk disk-test' failed after 5 attempt(s). Error: InternalServerError`nErrorCode: InternalServerError`nStatusCode: 500"
+$global:CoreFailureErrors['vm-one'] = "$replicationError`nBearer synthetic-worker-token client_secret=synthetic-worker-secret"
+Invoke-TestSubmission @{ sessionId = $replicationId; csvBlobPath = 'vms.csv' } | Out-Null
+$replicationFailure = $null
+try { Invoke-TestWorker $replicationId; throw 'Expected replication failure.' }
+catch {
+    if ($_.Exception.Message -notlike '*replication failed*') { throw }
+    $replicationFailure = $_.Exception.Message
+}
+$state = (Get-DRSessionState $global:TestClient $replicationId).Value
+Assert-Test ($replicationFailure.Contains($replicationError) -and $replicationFailure.Contains($state.results[0].error)) 'The replication exception must include the complete original error, matching session status.'
+Assert-Test ($replicationFailure.Contains("VM 'vm-one' (source subscription 'source-a', resource group 'rg-web')")) 'Replication errors must retain the failing source VM identity.'
+Assert-Test (-not $replicationFailure.Contains('synthetic-worker-token') -and -not $replicationFailure.Contains('synthetic-worker-secret')) 'Propagating failure details must preserve credential redaction.'
+Assert-Test ($state.status -eq 'FAILED' -and $state.requiresReview -and $state.results[1].status -eq 'SUCCEEDED') 'Detailed exceptions must not prevent independent replications or change terminal failure handling.'
 
 $id3 = '44444444-4444-4444-8444-444444444444'
 $global:PreflightFailures = @()

@@ -26,9 +26,24 @@ try {
         Headers = @{ 'Content-Type' = 'application/json'; 'Cache-Control' = 'no-store'; 'Retry-After' = '5' }
         Body = ((Get-DRSessionResponse $record.Value) | ConvertTo-Json -Depth 20)
     })
+    $status = $record.Value.status
+    $description = switch ($status) {
+        { $_ -in @('PENDING', 'SUBMISSION_UNKNOWN') } { 'In attesa di conferma dalla coda.' }
+        'QUEUED' { 'In coda, in attesa di elaborazione.' }
+        'PREFLIGHT' { 'Verifica dei prerequisiti in corso.' }
+        'RUNNING' { 'Replica in corso.' }
+        'SUCCEEDED' { 'Replica riuscita.' }
+        'FAILED' { 'La sessione non si e conclusa con successo.' }
+        default { 'La sessione ha restituito lo stato indicato.' }
+    }
+    Write-DRAuditEvent -Operation 'Read DR session status' -Status Succeeded `
+        -TechnicalAction 'Get-DRStatus - composizione della risposta HTTP dallo stato persistente' `
+        -Description "Ho letto lo stato della sessione ($status): $description Non ho avviato repliche."
 }
 catch {
-    Write-DRAuditEvent -Operation 'Read DR session status' -Status Failed -ErrorMessage $_.Exception.Message
+    Write-DRAuditEvent -Operation 'Read DR session status' -Status Failed -ErrorMessage $_.Exception.Message `
+        -TechnicalAction 'Get-DRStatus - lettura dello stato e preparazione della risposta HTTP' `
+        -Description 'Non ho potuto leggere o restituire lo stato della sessione richiesta.'
     $code = if ($_.Exception.Data.Contains('HttpStatusCode')) { [int]$_.Exception.Data['HttpStatusCode'] } else { 503 }
     $message = if ($_.Exception.Data.Contains('HttpStatusCode')) { $_.Exception.Message } else { 'Session status is unavailable. Consult the Function logs.' }
     Push-OutputBinding -Name Response -Value ([HttpResponseContext]@{
