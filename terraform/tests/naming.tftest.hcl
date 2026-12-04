@@ -69,6 +69,8 @@ variables {
   target_identity_name    = "existing-target-identity"
   function_app_name       = "func-naming-test"
   resource_names          = {}
+  target_vnet_rg_suffix   = null
+  target_tlc_rg_suffix    = null
 }
 
 run "async_storage_and_identity_are_private" {
@@ -312,8 +314,9 @@ run "subscription_and_resource_suffixes_are_independent" {
     condition = (azurerm_function_app_flex_consumption.hosting.app_settings["TARGET_SUBSCRIPTION_SUFFIX"] == "-DR" &&
       azurerm_function_app_flex_consumption.hosting.app_settings["TARGET_RESOURCE_GROUP_SUFFIX"] == "-MS-DR" &&
       azurerm_function_app_flex_consumption.hosting.app_settings["TARGET_VNET_NAME_SUFFIX"] == "-MS-DR" &&
+      azurerm_function_app_flex_consumption.hosting.app_settings["TARGET_VNET_RG_SUFFIX"] == "-MS-DR" &&
     azurerm_function_app_flex_consumption.hosting.app_settings["TARGET_DES_NAME_SUFFIX"] == "-MS-DR")
-    error_message = "Without a Resource Group override, the workload group must inherit the resource suffix without changing the subscription mapping."
+    error_message = "Without overrides, workload and network Resource Groups must inherit the resource suffix without changing the subscription mapping."
   }
 }
 
@@ -362,6 +365,155 @@ run "padded_workload_group_suffix_is_rejected" {
     target_resource_group_suffix = " -RECOVERY "
   }
   expect_failures = [var.target_resource_group_suffix]
+}
+
+run "vnet_group_suffix_does_not_change_other_suffixes" {
+  command = plan
+
+  variables {
+    target_vnet_rg_suffix        = "dr"
+    target_resource_group_suffix = "-RECOVERY"
+    target_des_rg_suffix         = "-KEYS"
+    target_name_suffix           = "-DR"
+    target_subscription_suffix   = "-SUB-DR"
+  }
+
+  assert {
+    condition = alltrue([
+      for setting, suffix in {
+        TARGET_VNET_RG_SUFFIX        = "dr"
+        TARGET_VNET_NAME_SUFFIX      = "-DR"
+        TARGET_ASG_NAME_SUFFIX       = "-DR"
+        TARGET_RESOURCE_GROUP_SUFFIX = "-RECOVERY"
+        TARGET_SUBSCRIPTION_SUFFIX   = "-SUB-DR"
+        TARGET_LB_NAME_SUFFIX        = "-DR"
+        TARGET_LB_RG_SUFFIX          = "-DR"
+        TARGET_DES_NAME_SUFFIX       = "-DR"
+        TARGET_DES_RG_SUFFIX         = "-KEYS"
+      } : azurerm_function_app_flex_consumption.hosting.app_settings[setting] == suffix
+    ])
+    error_message = "The exact network Resource Group suffix must reach TARGET_VNET_RG_SUFFIX without changing any other target suffix."
+  }
+
+  assert {
+    condition     = !contains(keys(azurerm_function_app_flex_consumption.hosting.app_settings), "TARGET_TLC_RG_SUFFIX")
+    error_message = "Unless TLC is explicitly configured, preserve the routing of existing environments."
+  }
+}
+
+run "common_tlc_suffix_reaches_network_groups_without_changing_infrastructure" {
+  command = plan
+
+  variables {
+    target_tlc_rg_suffix         = "dr"
+    target_resource_group_suffix = "-INFRA"
+    target_name_suffix           = "-NAMES"
+  }
+
+  assert {
+    condition = alltrue([
+      for setting, suffix in {
+        TARGET_TLC_RG_SUFFIX         = "dr"
+        TARGET_VNET_RG_SUFFIX        = "dr"
+        TARGET_LB_RG_SUFFIX          = "dr"
+        TARGET_RESOURCE_GROUP_SUFFIX = "-INFRA"
+        TARGET_DES_RG_SUFFIX         = "-NAMES"
+        TARGET_VNET_NAME_SUFFIX      = "-NAMES"
+        TARGET_LB_NAME_SUFFIX        = "-NAMES"
+      } : azurerm_function_app_flex_consumption.hosting.app_settings[setting] == suffix
+    ])
+    error_message = "The TLC group suffix must reach VNet and Load Balancer independently of workload groups and network names."
+  }
+
+  assert {
+    condition = alltrue([
+      for setting in ["TARGET_ASG_RG_SUFFIX", "TARGET_NSG_RG_SUFFIX", "TARGET_NIC_RG_SUFFIX", "TARGET_NIC_NAME_SUFFIX"] :
+      !contains(keys(azurerm_function_app_flex_consumption.hosting.app_settings), setting)
+    ])
+    error_message = "Omitted per-resource overrides must not suppress the common TLC suffix or legacy NIC name."
+  }
+}
+
+run "target_name_overrides_are_independent" {
+  command = plan
+
+  variables {
+    target_tlc_rg_suffix                = "dr"
+    target_vm_name_suffix               = "-VM"
+    target_vm_rg_suffix                 = "-VMRG"
+    target_os_disk_name_suffix          = "-OS"
+    target_data_disk_name_suffix        = "-DATA"
+    target_disk_rg_suffix               = "-DISKRG"
+    target_nic_name_suffix              = ""
+    target_nic_rg_suffix                = "-NICRG"
+    target_ip_configuration_name_suffix = "-IP"
+    target_vnet_name_suffix             = "dr"
+    target_vnet_rg_suffix               = "-VNETRG"
+    target_subnet_name_suffix           = "-SUB"
+    target_asg_name_suffix              = "-ASG"
+    target_asg_rg_suffix                = "-ASGRG"
+    target_nsg_name_suffix              = "-NSG"
+    target_nsg_rg_suffix                = ""
+    target_lb_name_suffix               = "-LB"
+    target_lb_rg_suffix                 = "-LBRG"
+    target_backend_pool_name_suffix     = "-POOL"
+    target_des_name_suffix              = "-CRYPT"
+    target_des_rg_suffix                = "-KEYSRG"
+  }
+
+  assert {
+    condition = alltrue([
+      for setting, suffix in {
+        TARGET_TLC_RG_SUFFIX                = "dr"
+        TARGET_VM_NAME_SUFFIX               = "-VM"
+        TARGET_VM_RG_SUFFIX                 = "-VMRG"
+        TARGET_OS_DISK_NAME_SUFFIX          = "-OS"
+        TARGET_DATA_DISK_NAME_SUFFIX        = "-DATA"
+        TARGET_DISK_RG_SUFFIX               = "-DISKRG"
+        TARGET_NIC_NAME_SUFFIX              = ""
+        TARGET_NIC_RG_SUFFIX                = "-NICRG"
+        TARGET_IP_CONFIGURATION_NAME_SUFFIX = "-IP"
+        TARGET_VNET_NAME_SUFFIX             = "dr"
+        TARGET_VNET_RG_SUFFIX               = "-VNETRG"
+        TARGET_SUBNET_NAME_SUFFIX           = "-SUB"
+        TARGET_ASG_NAME_SUFFIX              = "-ASG"
+        TARGET_ASG_RG_SUFFIX                = "-ASGRG"
+        TARGET_NSG_NAME_SUFFIX              = "-NSG"
+        TARGET_NSG_RG_SUFFIX                = ""
+        TARGET_LB_NAME_SUFFIX               = "-LB"
+        TARGET_LB_RG_SUFFIX                 = "-LBRG"
+        TARGET_BACKEND_POOL_NAME_SUFFIX     = "-POOL"
+        TARGET_DES_NAME_SUFFIX              = "-CRYPT"
+        TARGET_DES_RG_SUFFIX                = "-KEYSRG"
+      } : azurerm_function_app_flex_consumption.hosting.app_settings[setting] == suffix
+    ])
+    error_message = "Every resource name and group must receive its own literal suffix, including an explicit empty string."
+  }
+}
+
+run "empty_network_group_suffix_preserves_the_source_group_names" {
+  command = plan
+
+  variables {
+    target_vnet_rg_suffix = ""
+    target_name_suffix    = "-DR"
+  }
+
+  assert {
+    condition = (
+      azurerm_function_app_flex_consumption.hosting.app_settings["TARGET_VNET_RG_SUFFIX"] == "" &&
+      azurerm_function_app_flex_consumption.hosting.app_settings["TARGET_VNET_NAME_SUFFIX"] == "-DR"
+    )
+    error_message = "An explicit empty network Resource Group suffix must be preserved without clearing the network resource name suffix."
+  }
+}
+
+run "padded_network_group_suffix_is_rejected" {
+  command = plan
+  variables {
+    target_vnet_rg_suffix = " dr "
+  }
+  expect_failures = [var.target_vnet_rg_suffix]
 }
 
 run "des_name_suffix_does_not_change_other_suffixes" {

@@ -104,13 +104,28 @@ L'ordine vale **all'interno della sessione**, non tra messaggi di sessioni diver
 
 Il worker risolve la primaria tramite UAMI sorgente e la relativa DR tramite UAMI DR: **nome primario + `target_subscription_suffix`**, predefinito `-DR`. La destinazione deve essere unica, abilitata, distinta dalla sorgente e nello stesso tenant Microsoft Entra, la directory delle identita. Non esiste una destinazione globale di fallback.
 
-`target_name_suffix`, predefinito `-DR`, determina i suffissi predefiniti di rete, bilanciamento e cifratura e dei rispettivi Resource Group. L'opzionale `target_resource_group_suffix` cambia solo il suffisso dei gruppi che ospitano VM, dischi e NIC replicate. Se omesso, questi gruppi continuano a usare `target_name_suffix`. La subscription resta governata da `target_subscription_suffix`; subnet, VM e dischi conservano i propri nomi.
+### Come configurare separatamente i nomi e i Resource Group di ripristino
 
-Per esempio, con `target_resource_group_suffix = "-RECOVERY"` e `target_name_suffix` lasciato a `-DR`, la Function cerca la VM e i dischi in `rg-web-RECOVERY` a partire da `rg-web`, ma continua a cercare la rete e il suo gruppo con `-DR`. I gruppi di destinazione devono gia esistere: questa impostazione non crea o rinomina Resource Group. Si puo attivare l'opzione nel [file di esempio dei valori Terraform](terraform/terraform.tfvars.example).
+`target_tlc_rg_suffix` definisce il suffisso comune dei Resource Group **TLC**, cioe dei gruppi delle risorse `Microsoft.Network`. Vale per Virtual Network (VNet), Network Interface (NIC), Application Security Group (ASG), Network Security Group (NSG) e Load Balancer. La subnet e contenuta nella VNet e il backend pool nel Load Balancer: non hanno un Resource Group autonomo. Per le risorse TLC, la Function parte dal **vero Resource Group sorgente di ciascuna risorsa** ricavato dal suo identificativo Azure. In particolare, non usa il gruppo della macchina virtuale per cercare un Load Balancer. Gruppi sorgenti distinti restano distinti.
 
-Un Disk Encryption Set (DES) collega i dischi alla chiave di cifratura. Il parametro facoltativo `target_des_name_suffix` cambia solo il suffisso del nome del DES nella subscription DR. Con `target_des_name_suffix = "-BOLLA"` e `target_name_suffix = "-DR"`, da `des-primario` in `rg-keys` la Function calcola `des-primario-BOLLA` in `rg-keys-DR`. Se omesso, il parametro eredita `target_name_suffix`; con `""` la Function usa lo stesso nome del sorgente, ma sempre nella subscription DR.
+| Quale risorsa o componente viene risolto | Quale variabile cambia il nome di destinazione | Quale variabile cambia il Resource Group di destinazione |
+|---|---|---|
+| Macchina virtuale. | `target_vm_name_suffix` | `target_vm_rg_suffix` |
+| Disco del sistema operativo e dischi dati. | `target_os_disk_name_suffix` e `target_data_disk_name_suffix` | `target_disk_rg_suffix`, applicato al gruppo sorgente della VM come nella replica esistente. |
+| Scheda di rete e sue configurazioni IP. | `target_nic_name_suffix` e `target_ip_configuration_name_suffix` | `target_nic_rg_suffix` per la scheda; le configurazioni appartengono alla scheda. |
+| Rete virtuale e subnet. | `target_vnet_name_suffix` e `target_subnet_name_suffix` | `target_vnet_rg_suffix` per la rete; la subnet appartiene alla rete. |
+| Gruppo di sicurezza applicativo e gruppo di sicurezza di rete. | `target_asg_name_suffix` e `target_nsg_name_suffix` | `target_asg_rg_suffix` e `target_nsg_rg_suffix` |
+| Load Balancer e backend pool, il gruppo delle destinazioni del traffico. | `target_lb_name_suffix` e `target_backend_pool_name_suffix` | `target_lb_rg_suffix` per il Load Balancer; il pool appartiene al Load Balancer. |
+| Disk Encryption Set (DES), la risorsa che collega i dischi alla chiave di cifratura. | `target_des_name_suffix` | `target_des_rg_suffix` |
 
-Il parametro facoltativo `target_des_rg_suffix` valorizza solo `TARGET_DES_RG_SUFFIX`, il suffisso del Resource Group in cui cercare o creare il DES. Se omesso, eredita `target_name_suffix`; con `""` conserva il nome del gruppo sorgente. Nell'esempio precedente, impostando `target_des_rg_suffix = ""` la Function cerca `des-primario-BOLLA` in `rg-keys`, sempre nella subscription DR. Il nome del DES e gli altri suffissi restano invariati.
+Il valore si aggiunge **letteralmente**, senza inserire un trattino. Per esempio, con `target_tlc_rg_suffix = "dr"` e `target_vnet_name_suffix = "-NET"`, una rete `vnet-web` del gruppo `rg-network` viene cercata come `vnet-web-NET` in `rg-networkdr`. Se si aggiunge `target_lb_name_suffix = "-LB"`, un Load Balancer `lb-web` sorgente in `rg-traffic` viene cercato come `lb-web-LB` in `rg-trafficdr`; un eventuale `target_lb_rg_suffix` prevale sul suffisso comune TLC.
+
+- Un override specifico omesso eredita il valore comune dove applicabile: `target_resource_group_suffix` per VM e dischi, `target_tlc_rg_suffix` per la rete, `target_name_suffix` per i nomi di rete e il DES. Il nome NSG eredita il suffisso del nome VNet. Senza `target_tlc_rg_suffix` sono mantenuti i precedenti default dei gruppi: ASG/NSG seguono il suffisso del gruppo VNet, Load Balancer quello generale e la scheda quello del workload.
+- `""` non aggiunge un suffisso. VM, dischi, subnet, configurazioni IP e backend pool mantengono gia il nome sorgente quando non si imposta il relativo input. Per la scheda di rete, omettere `target_nic_name_suffix` mantiene il formato storico `<nome VM sorgente>-nic`; impostarlo a `""` usa il vero nome della scheda sorgente.
+- Il suffisso della macchina virtuale cambia il nome della risorsa Azure, non il nome del sistema operativo sul disco copiato. Resource Group, VNet/subnet, ASG, NSG, Load Balancer e backend pool richiesti devono gia esistere; la replica puo creare o riusare i dischi, la NIC e la VM. I suffissi **non rinominano o spostano risorse esistenti**. Restano valide le [regole Azure per i nomi delle risorse](https://learn.microsoft.com/azure/azure-resource-manager/management/resource-name-rules).
+- Se una VM esiste gia nel percorso calcolato, il riuso verifica che siano collegati la scheda di rete e i dischi previsti, inclusi i dischi dati nella posizione originale. La Function non sostituisce gli allegati della VM per adeguarla a suffissi cambiati dopo la creazione.
+
+Gli esempi si trovano nel [file dei valori Terraform](terraform/terraform.tfvars.example). Dopo avere applicato le impostazioni Terraform e pubblicato il codice aggiornato, creare una sessione con un nuovo `sessionId`: i suffissi vengono salvati nella richiesta originale e non cambiano per le sessioni gia registrate.
 
 ### Quando la Function riusa o crea il Disk Encryption Set di ripristino
 
@@ -126,11 +141,11 @@ Non avviare sessioni sovrapposte che possono creare lo stesso DES, ne scritture 
 
 La Function legge gli identificativi completi della NIC primaria e delle sue configurazioni IP. Ogni Load Balancer viene identificato da subscription, Resource Group e nome: due Load Balancer omonimi in gruppi diversi non vengono confusi. Tutti i loro backend pool richiesti devono esistere prima delle creazioni.
 
-La NIC DR viene creata nel gruppo ricavato da quello della NIC sorgente, usando `target_resource_group_suffix` se impostato, anche quando il gruppo della NIC e distinto da quello della VM. VNet, ASG, NSG e ciascun Load Balancer usano il proprio Resource Group sorgente, non quello della VM. Per ASG/NSG si applica il suffisso dei gruppi di rete; il nome NSG usa il suffisso dei nomi VNet gia configurato.
+La NIC DR viene creata nel gruppo ricavato da quello della NIC sorgente, anche quando il gruppo e distinto da quello della VM. Con TLC configurato, la NIC, la VNet, i gruppi di sicurezza e ciascun Load Balancer usano il suffisso TLC, salvo un override per il proprio tipo di risorsa.
 
 La replica mantiene tutte le configurazioni IP della NIC primaria, gli indirizzi privati statici e gli ASG di ciascuna configurazione. Una nuova NIC conserva anche il collegamento al corrispondente NSG. Il codice non riscrive le regole NSG o le associazioni della subnet, che restano responsabilita del gestore della rete.
 
-I pool vengono cercati per nome nel rispettivo Load Balancer DR. `BACKEND_POOL_NAME_OVERRIDE` resta utilizzabile quando un Load Balancer sorgente usa un solo pool; non puo sostituire piu pool distinti con uno solo. Dopo la creazione della VM, tutte le associazioni mancanti vengono aggiunte alla NIC in un unico aggiornamento e rilette per verifica. Il riuso non duplica le associazioni e non elimina collegamenti preesistenti.
+I pool vengono cercati per nome nel rispettivo Load Balancer DR, applicando `target_backend_pool_name_suffix`. `BACKEND_POOL_NAME_OVERRIDE`, un nome completo, prevale quando il Load Balancer sorgente usa un solo pool; non puo sostituire piu pool distinti con uno solo. Dopo la creazione della VM, tutte le associazioni mancanti vengono aggiunte alla NIC in un unico aggiornamento e rilette per verifica. Il riuso non duplica le associazioni e non elimina collegamenti preesistenti.
 
 Le combinazioni devono essere supportate da Azure. La Function non crea i Load Balancer e non modifica frontend, regole, probe o configurazioni esterne per rendere accettabile una topologia non supportata.
 
@@ -600,6 +615,7 @@ Il nuovo [collaudo live delle quattro priorita](tests/live-csv-priority.ps1) usa
 | REQ-DEPLOY-001: pubblicare con i tre riferimenti del target, senza Terraform. | Test PowerShell/Bash con Terraform assente, hostname restituito da Azure e input parziali/misti bloccati prima delle modifiche; compatibilita degli output Terraform verificata separatamente. |
 | REQ-MLB-001: conservare tutte le associazioni LB della NIC replicata. | Due LB omonimi in gruppi distinti, tre pool su due configurazioni IP, verifica della scrittura effettiva, riuso senza duplicati e pool mancante che blocca il preflight. |
 | REQ-RG-001: ricavare i gruppi dalle relazioni sorgenti complete. | Gruppi separati per NIC, VNet, ASG, NSG e ciascun LB; nessuna assunzione che coincidano con il gruppo della VM. |
+| REQ-NAMING-001: indipendenza dei suffissi di nomi e gruppi, con TLC come convenzione comune di rete. | Il [test di naming target](tests/target-naming.ps1) verifica percorsi effettivi nel preflight, i nomi usati per dischi, interfacce e VM, e il riuso e le associazioni senza scritture duplicate. |
 | REQ-AUDIT-001 e REQ-HISTORY-001: tracciare azioni e configurazioni, anche prima dell'accodamento. | Eventi di inizio/esito/durata/identita/tentativo, cronologia per sessione e VM, diagnostica Blob prima del worker, errori originali nelle exception del worker e test di redazione delle credenziali. |
 | CON-CONTRACT-001: non cambiare log e risposte cliente esistenti. | Nomi e tipi HTTP verificati, quattro classi e contatori preservati, stage log e metadati cliente mantenuti, confronto con lo stato persistente anche in errore. |
 

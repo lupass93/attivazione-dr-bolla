@@ -4,8 +4,7 @@
 #
 # Key differences from the original script:
 #   - SourceVmName is consumed directly from CSV (no lowest-suffix auto-discovery).
-#   - All target resource names are derived by appending $TargetNameSuffix (default: '-DR')
-#     to source names discovered at runtime (VNet, DES, LB RG, resource group, subscription).
+#   - Target names and groups use the suffixes captured in the session plan.
 #   - Returns a structured result object instead of writing to a local JSON file.
 #   - Called sequentially by the session queue worker.
 
@@ -202,7 +201,7 @@ function Resolve-DRResourceReference {
 function Get-DRLoadBalancerReferences {
     param(
         [object[]]$IpConfigurations, [string]$TargetSubscriptionId,
-        [string]$NameSuffix = '', [string]$ResourceGroupSuffix = ''
+        [string]$NameSuffix = '', [string]$ResourceGroupSuffix = '', [string]$IpConfigurationNameSuffix = ''
     )
     $balancers = [ordered]@{}
     foreach ($ip in $IpConfigurations) {
@@ -220,6 +219,7 @@ function Get-DRLoadBalancerReferences {
             }
             $balancers[$key].PoolReferences.Add(@{
                 SourceId = [string]$pool.Id; SourceName = $poolName; IpConfigurationName = [string]$ip.Name
+                TargetIpConfigurationName = "$($ip.Name)$IpConfigurationNameSuffix"
             })
         }
     }
@@ -497,7 +497,8 @@ function Select-BackendPool {
     param(
         [Parameter(Mandatory = $true)]  [object]   $LoadBalancer,
         [Parameter(Mandatory = $false)] [string[]] $SourcePoolNames,
-        [Parameter(Mandatory = $false)] [string]   $PoolNameOverride
+        [Parameter(Mandatory = $false)] [string]   $PoolNameOverride,
+        [string]$NameSuffix = ''
     )
     $pools = @($LoadBalancer.BackendAddressPools)
     if ($pools.Count -eq 0) { throw "Load balancer '$($LoadBalancer.Name)' has no backend pools." }
@@ -509,11 +510,12 @@ function Select-BackendPool {
     }
 
     if ($SourcePoolNames -and $SourcePoolNames.Count -gt 0) {
-        $hits = @($SourcePoolNames | ForEach-Object { $n = $_; $pools | Where-Object { $_.Name -eq $n } } | Where-Object { $_ })
+        $hits = @($SourcePoolNames | ForEach-Object { $n = "$_$NameSuffix"; $pools | Where-Object { $_.Name -eq $n } } | Where-Object { $_ })
         if ($hits.Count -eq 1) { return $hits[0] }
         if ($hits.Count -gt 1) { throw "Ambiguous backend pool selection by source name. Matches: $($hits.Name -join ', ')." }
     }
 
+    if ($NameSuffix) { throw "No backend pool matches the source names with suffix '$NameSuffix' on '$($LoadBalancer.Name)'." }
     if ($pools.Count -eq 1) { return $pools[0] }
 
     $strict = @($pools | Where-Object { $_.Name -match '^(?i)(bepool|backendpool)$' })
@@ -534,10 +536,11 @@ function Get-DRPrerequisites {
         [string]$DesResourceGroup, [string]$LoadBalancerName, [string]$LoadBalancerResourceGroup,
         [string[]]$SourcePoolNames, [string]$PoolNameOverride, [object]$DefaultProfile,
         [object[]]$AsgReferences = @(), [object[]]$NsgReferences = @(),
-        [object[]]$LoadBalancerReferences = @(), [string]$NicResourceGroup = ''
+        [object[]]$LoadBalancerReferences = @(), [string]$NicResourceGroup = '',
+        [string]$DiskResourceGroup = '', [string]$BackendPoolNameSuffix = ''
     )
     $errors = [System.Collections.Generic.List[string]]::new()
-    $groups = @($VmResourceGroup, $VnetResourceGroup, $DesResourceGroup)
+    $groups = @($VmResourceGroup, $VnetResourceGroup, $DesResourceGroup, $DiskResourceGroup)
     if ($NicResourceGroup) { $groups += $NicResourceGroup }
     foreach ($reference in @($AsgReferences) + @($NsgReferences) + @($LoadBalancerReferences)) { $groups += $reference.ResourceGroup }
     if ($LoadBalancerName) { $groups += $LoadBalancerResourceGroup }
@@ -600,7 +603,7 @@ function Get-DRPrerequisites {
                 throw 'A single backend-pool override cannot replace multiple distinct source pools.'
             }
             foreach ($poolReference in $reference.PoolReferences) {
-                $expectedPoolName = if ($PoolNameOverride) { $PoolNameOverride } else { $poolReference.SourceName }
+                $expectedPoolName = if ($PoolNameOverride) { $PoolNameOverride } else { "$($poolReference.SourceName)$BackendPoolNameSuffix" }
                 $matches = @($lb.BackendAddressPools | Where-Object Name -eq $expectedPoolName)
                 if ($matches.Count -ne 1) { throw "Required backend pool '$expectedPoolName' is missing or ambiguous." }
                 $pool = $matches[0]
@@ -616,7 +619,8 @@ function Get-DRPrerequisites {
         try {
             $loadBalancer = Invoke-DRControlOperation 'Get-AzLoadBalancer' @{ ResourceGroupName = $LoadBalancerResourceGroup; Name = $LoadBalancerName; DefaultProfile = $DefaultProfile }
             if ($null -eq $loadBalancer) { throw "Load Balancer '$LoadBalancerName' was not returned." }
-            Select-BackendPool -LoadBalancer $loadBalancer -SourcePoolNames $SourcePoolNames -PoolNameOverride $PoolNameOverride | Out-Null
+            Select-BackendPool -LoadBalancer $loadBalancer -SourcePoolNames $SourcePoolNames `
+                -PoolNameOverride $PoolNameOverride -NameSuffix $BackendPoolNameSuffix | Out-Null
         }
         catch { $errors.Add("Load Balancer '$LoadBalancerName' / backend pool: $($_.Exception.Message)") }
     }
@@ -641,8 +645,8 @@ function Invoke-VMReplication {
     <#
     .SYNOPSIS
         Replicates a single VM (disks, NIC, VM, LB backend) from a source subscription
-        to a DR subscription.  All target names are derived by appending '-DR' to the
-        source names discovered at runtime.
+        to a DR subscription. Names and Resource Groups use the supplied suffixes;
+        omitted overrides retain the naming conventions of existing session plans.
     .PARAMETER SourceSubscription
         Source subscription name or ID (as it appears in Get-AzSubscription).
     .PARAMETER SourceResourceGroup
@@ -660,25 +664,51 @@ function Invoke-VMReplication {
     .PARAMETER TargetSubscriptionSuffix
         Suffix for the target subscription. Empty = no suffix.
     .PARAMETER TargetResourceGroupSuffix
-        Suffix for the target resource group. Empty = no suffix.
+        Default Resource Group suffix for VM and managed disks.
+    .PARAMETER TargetTlcRgSuffix
+        Default suffix for the Resource Groups of Microsoft.Network resources.
+    .PARAMETER TargetVmNameSuffix
+        Suffix for the Azure VM resource name, not the guest hostname. Empty = no suffix.
+    .PARAMETER TargetVmRgSuffix
+        Group suffix for the VM, based on the source VM group.
+    .PARAMETER TargetOsDiskNameSuffix
+        Suffix for the operating system managed disk name.
+    .PARAMETER TargetDataDiskNameSuffix
+        Suffix for the data managed disk names.
+    .PARAMETER TargetDiskRgSuffix
+        Group suffix for managed disks, based on the source VM group.
+    .PARAMETER TargetNicNameSuffix
+        Suffix for the source network interface name. If omitted, use the source VM name plus '-nic'.
+    .PARAMETER TargetNicRgSuffix
+        Group suffix based on the source network interface group, falling back to TLC.
+    .PARAMETER TargetIpConfigurationNameSuffix
+        Suffix for each network interface IP configuration.
     .PARAMETER TargetVnetNameSuffix
         Suffix for the target VNet name. Empty = no suffix.
     .PARAMETER TargetVnetRgSuffix
-        Suffix for the target VNet resource group name. Empty = no suffix.
+        Suffix for the target VNet group, falling back to TLC. Empty = no suffix.
+    .PARAMETER TargetSubnetNameSuffix
+        Suffix for the subnet looked up in the target VNet.
     .PARAMETER TargetLbNameSuffix
         Suffix for the target Load Balancer name. Empty = no suffix.
     .PARAMETER TargetLbRgSuffix
         Suffix for the target Load Balancer resource group name. Empty = no suffix.
+    .PARAMETER TargetBackendPoolNameSuffix
+        Suffix for the backend pool names, unless the absolute override is in use.
     .PARAMETER TargetDesNameSuffix
         Suffix for the target Disk Encryption Set name. Empty = no suffix.
     .PARAMETER TargetDesRgSuffix
         Suffix for the target Disk Encryption Set resource group name. Empty = no suffix.
     .PARAMETER TargetAsgNameSuffix
         Suffix for target Application Security Group names. Empty = no suffix.
-        ASG Resource Groups are derived from the source ASG IDs and must be pre-created.
-        Missing required ASGs fail the preflight before workload creation.
+    .PARAMETER TargetAsgRgSuffix
+        Group suffix based on each source Application Security Group ID.
+    .PARAMETER TargetNsgNameSuffix
+        Suffix for target Network Security Group names. If omitted, use the VNet name suffix.
+    .PARAMETER TargetNsgRgSuffix
+        Group suffix based on each source Network Security Group ID.
     .OUTPUTS
-        PSCustomObject with SourceVmName, TargetVmName, Status ('Succeeded'|'Failed'),
+        PSCustomObject with SourceVmName, TargetVmName, TargetVmResourceGroup, Status ('Succeeded'|'Failed'),
         Error, LogEntries, and Summary hashtable.
     #>
     [CmdletBinding()]
@@ -704,19 +734,22 @@ function Invoke-VMReplication {
         [Parameter(Mandatory = $true)]  [guid]     $SessionId,
         [string]$Criticita = '',
         [string]$Acronimo = '',
-        [switch]$PreflightOnly
+        [switch]$PreflightOnly,
+        [string]$TargetTlcRgSuffix,
+        [string]$TargetVmNameSuffix = '',
+        [string]$TargetVmRgSuffix = $TargetResourceGroupSuffix,
+        [string]$TargetOsDiskNameSuffix = '',
+        [string]$TargetDataDiskNameSuffix = '',
+        [string]$TargetDiskRgSuffix = $TargetResourceGroupSuffix,
+        [string]$TargetNicNameSuffix,
+        [string]$TargetNicRgSuffix = $TargetResourceGroupSuffix,
+        [string]$TargetIpConfigurationNameSuffix = '',
+        [string]$TargetSubnetNameSuffix = '',
+        [string]$TargetAsgRgSuffix = $TargetVnetRgSuffix,
+        [string]$TargetNsgNameSuffix = $TargetVnetNameSuffix,
+        [string]$TargetNsgRgSuffix = $TargetVnetRgSuffix,
+        [string]$TargetBackendPoolNameSuffix = ''
     )
-
-    # Use suffix parameters directly (no fallback logic)
-    $effSubSuffix      = $TargetSubscriptionSuffix
-    $effRgSuffix       = $TargetResourceGroupSuffix
-    $effVnetNameSuffix = $TargetVnetNameSuffix
-    $effVnetRgSuffix   = $TargetVnetRgSuffix
-    $effLbNameSuffix   = $TargetLbNameSuffix
-    $effLbRgSuffix     = $TargetLbRgSuffix
-    $effDesNameSuffix  = $TargetDesNameSuffix
-    $effDesRgSuffix    = $TargetDesRgSuffix
-    $effAsgNameSuffix  = $TargetAsgNameSuffix
 
     $script:LogBuffer = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
     $script:LogMetadata = @{ SessionId = $SessionId.ToString('D'); Criticita = $Criticita; Acronimo = $Acronimo }
@@ -742,6 +775,7 @@ function Invoke-VMReplication {
         SourceResourceGroup = $SourceResourceGroup
         TargetSubscriptionId = $null
         TargetVmName = $null
+        TargetVmResourceGroup = $null
         Status       = 'Running'
         Error        = $null
         Summary      = $null
@@ -751,6 +785,20 @@ function Invoke-VMReplication {
     try {
         # Track current stage for error reporting
         $currentStage = 'Initialization'
+        foreach ($entry in $PSBoundParameters.GetEnumerator()) {
+            if ($entry.Key -like 'Target*Suffix' -and $entry.Key -ne 'TargetSubscriptionSuffix' -and
+                ($entry.Value -match '[/\\\x00-\x1F\x7F]' -or $entry.Value -ne ([string]$entry.Value).Trim())) {
+                throw "Invalid '$($entry.Key)': a target naming suffix cannot contain path separators, control characters, or leading or trailing whitespace."
+            }
+        }
+        # Plans saved before TLC had separate VNet/Load Balancer settings and used the workload suffix for the NIC group.
+        if ($PSBoundParameters.ContainsKey('TargetTlcRgSuffix')) {
+            if (-not $PSBoundParameters.ContainsKey('TargetVnetRgSuffix')) { $TargetVnetRgSuffix = $TargetTlcRgSuffix }
+            if (-not $PSBoundParameters.ContainsKey('TargetAsgRgSuffix')) { $TargetAsgRgSuffix = $TargetTlcRgSuffix }
+            if (-not $PSBoundParameters.ContainsKey('TargetNsgRgSuffix')) { $TargetNsgRgSuffix = $TargetTlcRgSuffix }
+            if (-not $PSBoundParameters.ContainsKey('TargetLbRgSuffix')) { $TargetLbRgSuffix = $TargetTlcRgSuffix }
+            if (-not $PSBoundParameters.ContainsKey('TargetNicRgSuffix')) { $TargetNicRgSuffix = $TargetTlcRgSuffix }
+        }
 
         # ── Resolve subscriptions ───────────────────────────────────────────────
         Write-Log "Resolving subscriptions." -VmName $SourceVmName -Status Started `
@@ -786,7 +834,7 @@ function Invoke-VMReplication {
             SkipContextPopulation = $true; Scope = 'Process'
         } -IdentityClientId $env:TARGET_IDENTITY_CLIENT_ID).Context
         $targetSubscriptions = @(Invoke-DRControlOperation 'Get-AzSubscription' @{ TenantId = $sourceSub.TenantId; DefaultProfile = $targetLogin })
-        $targetSub = Resolve-DRSubscription -SourceSubscription $sourceSub -Subscriptions $targetSubscriptions -Suffix $effSubSuffix
+        $targetSub = Resolve-DRSubscription -SourceSubscription $sourceSub -Subscriptions $targetSubscriptions -Suffix $TargetSubscriptionSuffix
         $script:TargetContext = (Invoke-DRControlOperation 'Connect-AzAccount' @{
             Identity = $true; AccountId = $env:TARGET_IDENTITY_CLIENT_ID; Tenant = $targetSub.TenantId
             Subscription = $targetSub.Id; SkipContextPopulation = $true; Scope = 'Process'
@@ -800,8 +848,9 @@ function Invoke-VMReplication {
             -Details @{ source = @{ id = $sourceSub.Id; name = $sourceSub.Name }; target = @{ id = $targetSub.Id; name = $targetSub.Name } }
 
         # Derived target resource groups
-        $targetVmRg = "${SourceResourceGroup}${effRgSuffix}"
-        $targetDiskRg = $targetVmRg
+        $targetVmRg = "$SourceResourceGroup$TargetVmRgSuffix"
+        $targetDiskRg = "$SourceResourceGroup$TargetDiskRgSuffix"
+        $result.TargetVmResourceGroup = $targetVmRg
 
         # ── Stage A: Discover source VM configuration ───────────────────────────
         $currentStage = 'A'
@@ -814,7 +863,8 @@ function Invoke-VMReplication {
         $sourceVm = Invoke-WithRetry -Operation "Get-AzVM $SourceVmName" -ScriptBlock {
             Invoke-DRControlOperation 'Get-AzVM' @{ ResourceGroupName = $SourceResourceGroup; Name = $SourceVmName; DefaultProfile = $script:SourceContext }
         }
-        $result.TargetVmName = $sourceVm.Name
+        $targetVmName = "$($sourceVm.Name)$TargetVmNameSuffix"
+        $result.TargetVmName = $targetVmName
 
         # Primary NIC
         $nicRef = $sourceVm.NetworkProfile.NetworkInterfaces |
@@ -830,7 +880,9 @@ function Invoke-VMReplication {
         $sourceNic = Invoke-WithRetry -Operation "Get-AzNetworkInterface $sourceNicName" -ScriptBlock {
             Invoke-DRControlOperation 'Get-AzNetworkInterface' @{ ResourceGroupName = $sourceNicRg; Name = $sourceNicName; DefaultProfile = $script:SourceContext }
         }
-        $targetNicRg = "$sourceNicRg$effRgSuffix"
+        $targetNicRg = "$sourceNicRg$TargetNicRgSuffix"
+        $targetNicName = if ($PSBoundParameters.ContainsKey('TargetNicNameSuffix')) { "$sourceNicName$TargetNicNameSuffix" }
+            else { "$($sourceVm.Name)-nic" }
 
         $sourceIpConfig = $sourceNic.IpConfigurations | Where-Object { $_.Primary } | Select-Object -First 1
         if ($null -eq $sourceIpConfig) {
@@ -863,20 +915,21 @@ function Invoke-VMReplication {
 
         # Discover VNet and derive target VNet/RG
         $sourceSubnetId   = $sourceIpConfig.Subnet.Id
-        $targetSubnetName = Get-IdSegmentValue -ResourceId $sourceSubnetId -SegmentName 'subnets'
+        $sourceSubnetName = Get-IdSegmentValue -ResourceId $sourceSubnetId -SegmentName 'subnets'
         $srcVnetName      = Get-IdSegmentValue -ResourceId $sourceSubnetId -SegmentName 'virtualNetworks'
         $srcVnetRg        = Get-IdSegmentValue -ResourceId $sourceSubnetId -SegmentName 'resourceGroups'
-        $targetVnetName   = "${srcVnetName}${effVnetNameSuffix}"
-        $targetVnetRg     = "${srcVnetRg}${effVnetRgSuffix}"
+        $targetVnetName   = "$srcVnetName$TargetVnetNameSuffix"
+        $targetVnetRg     = "$srcVnetRg$TargetVnetRgSuffix"
 
-        if ([string]::IsNullOrWhiteSpace($targetSubnetName)) {
+        if ([string]::IsNullOrWhiteSpace($sourceSubnetName)) {
             throw "Could not determine subnet name from source NIC IP configuration."
         }
+        $targetSubnetName = "$sourceSubnetName$TargetSubnetNameSuffix"
 
         $sourceVnet = Invoke-DRControlOperation 'Get-AzVirtualNetwork' @{
             ResourceGroupName = $srcVnetRg; Name = $srcVnetName; DefaultProfile = $script:SourceContext
         }
-        $sourceSubnet = @($sourceVnet.Subnets | Where-Object Name -eq $targetSubnetName)
+        $sourceSubnet = @($sourceVnet.Subnets | Where-Object Name -eq $sourceSubnetName)
         if ($sourceSubnet.Count -ne 1) { throw "Source subnet '$sourceSubnetId' is missing or ambiguous." }
         foreach ($ip in $sourceNic.IpConfigurations) {
             if ((Normalize $ip.Subnet.Id) -ne (Normalize $sourceSubnetId)) {
@@ -884,20 +937,22 @@ function Invoke-VMReplication {
             }
         }
         $asgReferences = @($srcAsgIds | ForEach-Object {
-            Resolve-DRResourceReference $_ 'Microsoft.Network/applicationSecurityGroups' $targetSub.Id $effAsgNameSuffix $effVnetRgSuffix
+            Resolve-DRResourceReference $_ 'Microsoft.Network/applicationSecurityGroups' $targetSub.Id $TargetAsgNameSuffix $TargetAsgRgSuffix
         })
         $sourceNicNsg = Get-OptionalProp $sourceNic 'NetworkSecurityGroup'
         $sourceSubnetNsg = Get-OptionalProp $sourceSubnet[0] 'NetworkSecurityGroup'
         $sourceNsgIds = @(@($sourceNicNsg, $sourceSubnetNsg) | Where-Object { $_ -and $_.Id } |
             ForEach-Object { [string]$_.Id } | Sort-Object -Unique)
         $nsgReferences = @($sourceNsgIds | ForEach-Object {
-            Resolve-DRResourceReference $_ 'Microsoft.Network/networkSecurityGroups' $targetSub.Id $effVnetNameSuffix $effVnetRgSuffix
+            Resolve-DRResourceReference $_ 'Microsoft.Network/networkSecurityGroups' $targetSub.Id $TargetNsgNameSuffix $TargetNsgRgSuffix
         })
         $loadBalancerReferences = @(Get-DRLoadBalancerReferences -IpConfigurations @($sourceNic.IpConfigurations) `
-            -TargetSubscriptionId $targetSub.Id -NameSuffix $effLbNameSuffix -ResourceGroupSuffix $effLbRgSuffix)
+            -TargetSubscriptionId $targetSub.Id -NameSuffix $TargetLbNameSuffix -ResourceGroupSuffix $TargetLbRgSuffix `
+            -IpConfigurationNameSuffix $TargetIpConfigurationNameSuffix)
         $sourceIpDetails = @($sourceNic.IpConfigurations | ForEach-Object {
             @{
                 name = $_.Name; primary = $_.Primary; privateIp = $_.PrivateIpAddress; allocation = $_.PrivateIpAllocationMethod
+                targetName = "$($_.Name)$TargetIpConfigurationNameSuffix"
                 subnetId = $_.Subnet.Id
                 asgIds = @(@(Get-OptionalProp $_ 'ApplicationSecurityGroups') | Where-Object { $_ } | ForEach-Object { $_.Id })
                 backendPoolIds = @(@(Get-OptionalProp $_ 'LoadBalancerBackendAddressPools') | Where-Object { $_ } | ForEach-Object { $_.Id })
@@ -914,6 +969,7 @@ function Invoke-VMReplication {
                 sourceVnetId = $sourceVnet.Id
                 sourceSubnetNetworkSecurityGroupId = $(if ($sourceSubnetNsg) { $sourceSubnetNsg.Id } else { $null })
                 targetVmResourceGroup = $targetVmRg; targetNicResourceGroup = $targetNicRg
+                targetVmName = $targetVmName; targetNicName = $targetNicName; backendPoolNameSuffix = $TargetBackendPoolNameSuffix
                 targetVnet = @{ name = $targetVnetName; resourceGroup = $targetVnetRg; subnet = $targetSubnetName }
                 asgs = $asgReferences; nsgs = $nsgReferences; loadBalancers = $loadBalancerReferences
             }
@@ -948,13 +1004,14 @@ function Invoke-VMReplication {
             throw "OS disk '$osDiskName' has no Disk Encryption Set. DES is required for encrypted DR replication."
         }
         $desReference = Resolve-DRResourceReference $desSourceId 'Microsoft.Compute/diskEncryptionSets' `
-            $targetSub.Id $effDesNameSuffix $effDesRgSuffix
+            $targetSub.Id $TargetDesNameSuffix $TargetDesRgSuffix
         $targetDesName = $desReference.Name
         $targetDesRg   = $desReference.ResourceGroup
 
         $osSP = Get-OptionalProp -Object $osDisk -PropertyName 'SharingProfile'
         [void]$diskList.Add([pscustomobject]@{
             Name                       = $osDisk.Name
+            TargetName                 = "$($osDisk.Name)$TargetOsDiskNameSuffix"
             SourceDiskId               = $osDisk.Id
             SourceLocation             = [string]$osDisk.Location
             SizeGB                     = Get-OptionalProp $osDisk 'DiskSizeGB'
@@ -986,6 +1043,7 @@ function Invoke-VMReplication {
             $dSP = Get-OptionalProp -Object $dDisk -PropertyName 'SharingProfile'
             [void]$diskList.Add([pscustomobject]@{
                 Name                       = $dDisk.Name
+                TargetName                 = "$($dDisk.Name)$TargetDataDiskNameSuffix"
                 SourceDiskId               = $dDisk.Id
                 SourceLocation             = [string]$dDisk.Location
                 SizeGB                     = Get-OptionalProp $dDisk 'DiskSizeGB'
@@ -1006,6 +1064,10 @@ function Invoke-VMReplication {
         }
 
         $diskInfos    = @($diskList)
+        $duplicateDisk = $diskInfos | Group-Object TargetName | Where-Object Count -gt 1 | Select-Object -First 1
+        if ($duplicateDisk) {
+            throw "Multiple source disks resolve to target disk '$($duplicateDisk.Name)' in Resource Group '$targetDiskRg'. Use distinct target disk names."
+        }
         $targetVmTags = Build-TargetTags -SourceTags $sourceVm.Tags -Prefix '' -ExtraTags $AdditionalTags
         Write-DRAuditEvent -Operation 'Discover OS and data disks and select DR encryption' -ResourceId $sourceVm.Id `
             -TechnicalAction 'Inventario dischi - disco di sistema, dischi dati e mapping del Disk Encryption Set di destinazione' `
@@ -1066,7 +1128,8 @@ function Invoke-VMReplication {
         $prerequisites = Get-DRPrerequisites -VmName $SourceVmName -VmResourceGroup $targetVmRg `
             -VnetResourceGroup $targetVnetRg -VnetName $targetVnetName -SubnetName $targetSubnetName `
             -AsgReferences $asgReferences -NsgReferences $nsgReferences -DesResourceGroup $targetDesRg `
-            -LoadBalancerReferences $loadBalancerReferences -NicResourceGroup $targetNicRg -PoolNameOverride $BackendPoolNameOverride `
+            -LoadBalancerReferences $loadBalancerReferences -NicResourceGroup $targetNicRg -DiskResourceGroup $targetDiskRg `
+            -PoolNameOverride $BackendPoolNameOverride -BackendPoolNameSuffix $TargetBackendPoolNameSuffix `
             -DefaultProfile $script:TargetContext
 
         # Upload Stage B log
@@ -1111,7 +1174,8 @@ function Invoke-VMReplication {
 
         $targetDisksByName = @{}
         foreach ($disk in $diskInfos) {
-            $existingDisk = Invoke-DRControlOperation 'Get-AzDisk' @{ ResourceGroupName = $targetDiskRg; DiskName = $disk.Name; DefaultProfile = $script:TargetContext } -AllowNotFound
+            $targetDiskName = $disk.TargetName
+            $existingDisk = Invoke-DRControlOperation 'Get-AzDisk' @{ ResourceGroupName = $targetDiskRg; DiskName = $targetDiskName; DefaultProfile = $script:TargetContext } -AllowNotFound
             if ($existingDisk) {
                 $ok = (Normalize $existingDisk.CreationData.SourceResourceId) -eq (Normalize $disk.SourceDiskId) -and
                       (Normalize $existingDisk.Location) -eq (Normalize $targetLocation) -and
@@ -1122,13 +1186,13 @@ function Invoke-VMReplication {
                       (Compare-StringArrays -A @($existingDisk.Zones) -B @($disk.Zones)) -and
                       ([int](Get-OptionalProp -Object $existingDisk -PropertyName 'MaxShares')) -eq ([int]$disk.MaxShares)
                 if (-not $ok) {
-                    throw "Disk '$($disk.Name)' exists but configuration does not match (source disk/location/provisioning/SKU/DES/encryption/zones/shares). Disks created from snapshots cannot be resumed in direct-copy mode; no existing disk is overwritten or deleted."
+                    throw "Disk '$targetDiskName' exists but configuration does not match (source disk/location/provisioning/SKU/DES/encryption/zones/shares). Disks created from snapshots cannot be resumed in direct-copy mode; no existing disk is overwritten or deleted."
                 }
-                $targetDisksByName[$disk.Name] = $existingDisk
-                [void]$summary.DisksReused.Add($disk.Name)
-                Write-Log "  Disk reused: '$($disk.Name)'. Contents are not refreshed from the source." -VmName $SourceVmName `
+                $targetDisksByName[$targetDiskName] = $existingDisk
+                [void]$summary.DisksReused.Add($targetDiskName)
+                Write-Log "  Disk reused: '$targetDiskName'. Contents are not refreshed from the source." -VmName $SourceVmName `
                     -TechnicalAction 'Managed disk - riuso dopo verifica della compatibilita' `
-                    -Description "Ho riusato il disco '$($disk.Name)' senza aggiornare i dati dalla sorgente."
+                    -Description "Ho riusato il disco '$targetDiskName' senza aggiornare i dati dalla sorgente."
                 continue
             }
 
@@ -1147,15 +1211,15 @@ function Invoke-VMReplication {
                 $cfgArgs['OptimizedForFrequentAttach'] = [bool]$disk.OptimizedForFrequentAttach
             }
 
-            $diskConfig = Invoke-WithRetry -Operation "New-AzDiskConfig $($disk.Name)" -ScriptBlock { New-AzDiskConfig @cfgArgs -ErrorAction Stop }
-            $newDisk    = Invoke-WithRetry -Operation "New-AzDisk $($disk.Name)" -ScriptBlock {
-                Invoke-DRControlOperation 'New-AzDisk' @{ ResourceGroupName = $targetDiskRg; DiskName = $disk.Name; Disk = $diskConfig; DefaultProfile = $script:TargetContext }
+            $diskConfig = Invoke-WithRetry -Operation "New-AzDiskConfig $targetDiskName" -ScriptBlock { New-AzDiskConfig @cfgArgs -ErrorAction Stop }
+            $newDisk    = Invoke-WithRetry -Operation "New-AzDisk $targetDiskName" -ScriptBlock {
+                Invoke-DRControlOperation 'New-AzDisk' @{ ResourceGroupName = $targetDiskRg; DiskName = $targetDiskName; Disk = $diskConfig; DefaultProfile = $script:TargetContext }
             }
-            $targetDisksByName[$disk.Name] = $newDisk
-            [void]$summary.DisksCreated.Add($disk.Name)
-            Write-Log "  Disk created: '$($disk.Name)' directly from '$($disk.SourceDiskId)'." -VmName $SourceVmName -Status Succeeded `
+            $targetDisksByName[$targetDiskName] = $newDisk
+            [void]$summary.DisksCreated.Add($targetDiskName)
+            Write-Log "  Disk created: '$targetDiskName' directly from '$($disk.SourceDiskId)'." -VmName $SourceVmName -Status Succeeded `
                 -TechnicalAction 'Azure PowerShell - New-AzDisk (CreateOption Copy)' `
-                -Description "Ho creato il disco '$($disk.Name)' copiando direttamente da '$($disk.SourceDiskId)'."
+                -Description "Ho creato il disco '$targetDiskName' copiando direttamente da '$($disk.SourceDiskId)'."
         }
         Write-Log "Stage C complete. Disks=$($diskInfos.Count)" -VmName $SourceVmName -Status Succeeded `
             -TechnicalAction 'Stage C - verifica del completamento di copia o riuso dei managed disk' `
@@ -1208,9 +1272,6 @@ function Invoke-VMReplication {
             -TechnicalAction 'Configurazione rete - selezione della subnet di destinazione verificata nel preflight' `
             -Description "Ho individuato la subnet in cui collegare la macchina virtuale: $($targetSubnet.Id)."
 
-        $targetVmName  = [string]$sourceVm.Name
-        $targetNicName = "$targetVmName-nic"
-
         # Re-establish target subscription context before ASG lookup
         Write-Log "Re-establishing target subscription context before ASG and NIC operations." -VmName $SourceVmName -Status Started `
             -TechnicalAction 'Azure PowerShell - Set-AzContext (prima di operare sull''interfaccia di rete)' `
@@ -1235,17 +1296,18 @@ function Invoke-VMReplication {
                     if ([string]::IsNullOrWhiteSpace([string]$sourceIp.PrivateIpAddress)) {
                         throw "Source IP configuration '$($sourceIp.Name)' has no private address to preserve."
                     }
+                    $targetIpName = "$($sourceIp.Name)$TargetIpConfigurationNameSuffix"
                     $ipCfgArgs = @{
-                        Name = [string]$sourceIp.Name; SubnetId = $targetSubnet.Id
+                        Name = $targetIpName; SubnetId = $targetSubnet.Id
                         Primary = $sourceIp.Name -eq $sourceIpConfig.Name; PrivateIpAddress = [string]$sourceIp.PrivateIpAddress
                     }
                     $asgIds = @(@(Get-OptionalProp $sourceIp 'ApplicationSecurityGroups') | Where-Object { $_ } |
                         ForEach-Object { $prerequisites.AsgsBySourceId[[string]$_.Id] })
                     if ($asgIds.Count -gt 0) { $ipCfgArgs['ApplicationSecurityGroupId'] = $asgIds }
                     New-AzNetworkInterfaceIpConfig @ipCfgArgs -ErrorAction Stop
-                    Write-Log "Target IP configuration '$($sourceIp.Name)' will use '$($sourceIp.PrivateIpAddress)' statically on '$($targetSubnet.Id)'." -VmName $SourceVmName `
+                    Write-Log "Target IP configuration '$targetIpName' will use '$($sourceIp.PrivateIpAddress)' statically on '$($targetSubnet.Id)'." -VmName $SourceVmName `
                         -TechnicalAction 'Azure PowerShell - New-AzNetworkInterfaceIpConfig (configurazione locale, non applicata)' `
-                        -Description "Ho preparato la configurazione '$($sourceIp.Name)' con l'indirizzo privato statico '$($sourceIp.PrivateIpAddress)' per la subnet '$($targetSubnet.Id)'."
+                        -Description "Ho preparato la configurazione '$targetIpName' con l'indirizzo privato statico '$($sourceIp.PrivateIpAddress)' per la subnet '$($targetSubnet.Id)'."
                 }
             )
             $nicArguments = @{
@@ -1266,21 +1328,22 @@ function Invoke-VMReplication {
         }
         else {
             foreach ($sourceIp in $sourceNic.IpConfigurations) {
-                $matching = @($targetNic.IpConfigurations | Where-Object Name -eq $sourceIp.Name)
-                if ($matching.Count -ne 1) { throw "Existing NIC '$targetNicName' is missing IP configuration '$($sourceIp.Name)'." }
+                $targetIpName = "$($sourceIp.Name)$TargetIpConfigurationNameSuffix"
+                $matching = @($targetNic.IpConfigurations | Where-Object Name -eq $targetIpName)
+                if ($matching.Count -ne 1) { throw "Existing NIC '$targetNicName' is missing IP configuration '$targetIpName'." }
                 $existingIp = $matching[0]
                 if ((Normalize $existingIp.Subnet.Id) -ne (Normalize $targetSubnet.Id) -or
                     (Normalize $existingIp.PrivateIpAllocationMethod) -ne 'static' -or
                     (Normalize $existingIp.PrivateIpAddress) -ne (Normalize $sourceIp.PrivateIpAddress)) {
-                    throw "Existing NIC '$targetNicName' IP configuration '$($sourceIp.Name)' has a different subnet, allocation or private address."
+                    throw "Existing NIC '$targetNicName' IP configuration '$targetIpName' has a different subnet, allocation or private address."
                 }
                 $expectedAsgs = @(@(Get-OptionalProp $sourceIp 'ApplicationSecurityGroups') | Where-Object { $_ } |
                     ForEach-Object { $prerequisites.AsgsBySourceId[[string]$_.Id] })
                 $existingAsgs = @(@(Get-OptionalProp $existingIp 'ApplicationSecurityGroups') | Where-Object { $_ } | ForEach-Object { $_.Id })
                 if (-not (Compare-StringArrays $existingAsgs $expectedAsgs)) {
-                    Write-Log "Reused NIC '$targetNicName' IP '$($sourceIp.Name)' has different ASG memberships. External security configuration is not reconciled; manual review is required." 'WARN' -VmName $SourceVmName -Status Warning `
+                    Write-Log "Reused NIC '$targetNicName' IP '$targetIpName' has different ASG memberships. External security configuration is not reconciled; manual review is required." 'WARN' -VmName $SourceVmName -Status Warning `
                         -TechnicalAction 'Interfaccia di rete esistente - confronto delle associazioni agli Application Security Group' `
-                        -Description "Ho rilevato gruppi di sicurezza diversi dal previsto nella configurazione '$($sourceIp.Name)' della scheda '$targetNicName'. Non li ho modificati; occorre una verifica manuale."
+                        -Description "Ho rilevato gruppi di sicurezza diversi dal previsto nella configurazione '$targetIpName' della scheda '$targetNicName'. Non li ho modificati; occorre una verifica manuale."
                 }
             }
             [void]$summary.NicsReused.Add($targetNicName)
@@ -1298,8 +1361,9 @@ function Invoke-VMReplication {
 
         $osDiskInfo   = $diskInfos | Where-Object { $_.Role -eq 'OS' } | Select-Object -First 1
         if ($null -eq $osDiskInfo)   { throw "OS disk not found in captured disk list." }
-        $targetOsDisk = $targetDisksByName[$osDiskInfo.Name]
-        if ($null -eq $targetOsDisk) { throw "Target OS disk '$($osDiskInfo.Name)' not found in target disk map." }
+        $targetOsDisk = $targetDisksByName[$osDiskInfo.TargetName]
+        if ($null -eq $targetOsDisk) { throw "Target OS disk '$($osDiskInfo.TargetName)' not found in target disk map." }
+        $dataDiskInfos = @($diskInfos | Where-Object { $_.Role -eq 'Data' } | Sort-Object Lun)
 
         # Re-verify context before Get-AzVM to prevent context drift
         Set-SubscriptionContext -SubscriptionId $targetSub.Id -FriendlyName $targetSub.Name
@@ -1316,9 +1380,15 @@ function Invoke-VMReplication {
             if (@($existingVm.NetworkProfile.NetworkInterfaces.Id) -notcontains $targetNic.Id) {
                 throw "Existing VM '$targetVmName' is attached to a different NIC. Review the existing topology before retrying; no VM attachment is overwritten."
             }
+            foreach ($disk in $dataDiskInfos) {
+                $attached = @($existingVm.StorageProfile.DataDisks | Where-Object Lun -eq $disk.Lun)
+                if ($attached.Count -ne 1 -or $attached[0].ManagedDisk.Id -ne $targetDisksByName[$disk.TargetName].Id) {
+                    throw "Existing VM '$targetVmName' does not have target data disk '$($disk.TargetName)' attached at LUN $($disk.Lun). No VM attachment is overwritten."
+                }
+            }
             [void]$summary.VmsReused.Add($targetVmName)
             Write-Log "Reused VM '$targetVmName'." -VmName $SourceVmName `
-                -TechnicalAction 'Macchina virtuale - riuso dopo verifica di dimensione, disco di sistema e scheda di rete' `
+                -TechnicalAction 'Macchina virtuale - riuso dopo verifica di dimensione, dischi e scheda di rete' `
                 -Description "Ho riusato la macchina virtuale '$targetVmName' senza sostituirla."
         }
         else {
@@ -1346,9 +1416,9 @@ function Invoke-VMReplication {
                 default   { throw "Unsupported OS type '$($osDiskInfo.OsType)'." }
             }
 
-            foreach ($d in @($diskInfos | Where-Object { $_.Role -eq 'Data' } | Sort-Object Lun)) {
-                $mDisk = $targetDisksByName[$d.Name]
-                if ($null -eq $mDisk) { throw "Target data disk '$($d.Name)' not found." }
+            foreach ($d in $dataDiskInfos) {
+                $mDisk = $targetDisksByName[$d.TargetName]
+                if ($null -eq $mDisk) { throw "Target data disk '$($d.TargetName)' not found." }
                 $vmConfig = Add-AzVMDataDisk -VM $vmConfig -Name $mDisk.Name -ManagedDiskId $mDisk.Id `
                     -Lun ([int]$d.Lun) -Caching $d.Caching -CreateOption Attach -ErrorAction Stop
             }
@@ -1401,8 +1471,8 @@ function Invoke-VMReplication {
             $attachments = [System.Collections.Generic.List[object]]::new()
             foreach ($reference in $loadBalancerReferences) {
                 foreach ($poolReference in $reference.PoolReferences) {
-                    $matching = @($targetNic.IpConfigurations | Where-Object Name -eq $poolReference.IpConfigurationName)
-                    if ($matching.Count -ne 1) { throw "Target NIC IP '$($poolReference.IpConfigurationName)' is missing or ambiguous." }
+                    $matching = @($targetNic.IpConfigurations | Where-Object Name -eq $poolReference.TargetIpConfigurationName)
+                    if ($matching.Count -ne 1) { throw "Target NIC IP '$($poolReference.TargetIpConfigurationName)' is missing or ambiguous." }
                     $ip = $matching[0]
                     $pool = $prerequisites.PoolsBySourceId[$poolReference.SourceId]
                     $currentIds = @(@(Get-OptionalProp $ip 'LoadBalancerBackendAddressPools') | Where-Object { $_ } | ForEach-Object { $_.Id })

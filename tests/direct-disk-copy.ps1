@@ -50,7 +50,7 @@ function Invoke-CopyCase {
         function Get-DRPrerequisites {
             param($VmName, $VmResourceGroup, $VnetResourceGroup, $VnetName, $SubnetName, $AsgNames,
                 $DesResourceGroup, $LoadBalancerName, $LoadBalancerResourceGroup, $SourcePoolNames, $PoolNameOverride, $DefaultProfile,
-                $AsgReferences, $NsgReferences, $LoadBalancerReferences, $NicResourceGroup)
+                $AsgReferences, $NsgReferences, $LoadBalancerReferences, $NicResourceGroup, $DiskResourceGroup, $BackendPoolNameSuffix)
             if ($Case -eq 'MissingDesAndPrerequisite') { throw 'Required subnet is missing.' }
             @{ Subnet = $null; AsgIds = @() }
         }
@@ -166,6 +166,7 @@ function Invoke-CopyCase {
             foreach ($name in @('os', 'data')) {
                 [pscustomobject]@{
                     Name = $name
+                    TargetName = $name
                     SourceDiskId = "/subscriptions/source/resourceGroups/rg-source/providers/Microsoft.Compute/disks/$name"
                     SourceLocation = 'ITALYNORTH'
                     SkuName = 'Premium_LRS'
@@ -234,6 +235,7 @@ function Invoke-CopyCase {
         $targetLbName = $null
         $targetLbRg = 'rg-dr'
         $BackendPoolNameOverride = ''
+        $TargetBackendPoolNameSuffix = ''
         $targetDisksByName = @{}
         $result = @{}
         $failure = $null

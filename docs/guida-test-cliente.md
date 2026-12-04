@@ -425,19 +425,23 @@ Nel contesto di un Log Analytics workspace la tabella equivalente e `AppTraces`,
 
 ## Passo 14. Confermare ordine e risorse direttamente in Azure
 
+Per verificare le risorse di una sessione, usare i suffissi del piano salvato, non quelli attualmente impostati nella Function. In `Get-DRStatus`, `vmName` continua a identificare la VM sorgente.
+
 ```powershell
 $ResourceChecks = foreach ($Vm in $StatusPost.results | Where-Object status -eq 'SUCCEEDED') {
     if ([string]::IsNullOrWhiteSpace($Vm.targetSubscriptionId)) { throw 'Subscription DR non risolta.' }
-    $TargetGroup = "$($Vm.sourceResourceGroup)$($Manifest.replicationSettings.TargetResourceGroupSuffix)"
+    $Naming = $Manifest.replicationSettings
+    $TargetGroup = "$($Vm.sourceResourceGroup)$($Naming.TargetVmRgSuffix ?? $Naming.TargetResourceGroupSuffix)"
+    $TargetVmName = "$($Vm.vmName)$($Naming.TargetVmNameSuffix)"
     $View = az vm get-instance-view --subscription $Vm.targetSubscriptionId --resource-group $TargetGroup `
-        --name $Vm.vmName --query '{states:instanceView.statuses[].code,agent:instanceView.vmAgent.statuses[].displayStatus}' `
+        --name $TargetVmName --query '{states:instanceView.statuses[].code,agent:instanceView.vmAgent.statuses[].displayStatus}' `
         -o json --only-show-errors | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0) { throw "Verifica VM non riuscita: $($Vm.vmName)" }
+    if ($LASTEXITCODE -ne 0) { throw "Verifica VM non riuscita: $TargetVmName" }
     $CreatedAt = az vm show --subscription $Vm.targetSubscriptionId --resource-group $TargetGroup `
-        --name $Vm.vmName --query timeCreated -o tsv --only-show-errors
+        --name $TargetVmName --query timeCreated -o tsv --only-show-errors
     if ($LASTEXITCODE -ne 0) { throw 'Timestamp VM non disponibile.' }
     [pscustomobject]@{
-        Ordine = $Vm.activationOrder; Classe = $Vm.priorityClass; VM = $Vm.vmName
+        Ordine = $Vm.activationOrder; Classe = $Vm.priorityClass; VmSorgente = $Vm.vmName; VmDR = $TargetVmName
         SubscriptionDR = $Vm.targetSubscriptionId; GruppoDR = $TargetGroup
         StatiAzure = $View.states -join ','; GuestAgent = $View.agent -join ','
         CreataInAzure = $CreatedAt
@@ -449,6 +453,8 @@ $ResourceChecks | Sort-Object Ordine | Format-Table -AutoSize
 Una VM appena creata puo avere completato il provisioning prima che il guest agent, il processo interno che comunica con Azure, sia Ready. Attendere e ricontrollare: il collaudo automatico usa un limite di cinque minuti. Verificare anche dischi/cifratura, NIC/IP/ASG/backend pool e il servizio applicativo.
 
 Per le associazioni di rete leggere gli ID NIC direttamente dalla VM DR, senza cercare la NIC nel gruppo della VM. Controllare ogni configurazione IP e tutti i pool, identificando i Load Balancer tramite ID completi: nomi uguali in gruppi diversi non indicano la stessa risorsa. I log di scoperta riportano il mapping dei gruppi sorgenti/DR. Le regole di rete, i frontend e i probe restano esterni alla Function.
+
+Se si verifica un errore sui prerequisiti di rete, confrontare separatamente il Resource Group e il nome della risorsa con i [suffissi di destinazione del piano](../README.md#come-configurare-separatamente-i-nomi-e-i-resource-group-di-ripristino). `target_tlc_rg_suffix` imposta il suffisso dei gruppi TLC, anche per i Load Balancer, ma non cambia il nome della subnet, dei gruppi di sicurezza o del Load Balancer.
 
 **Per una creazione nuova:** le date di creazione devono rispettare il piano sistemico -> altamente critico -> critico -> non critico. In riuso le date sono storiche: usare gli istanti dei tentativi per dimostrare la sequenza e non dichiarare copie nuove.
 

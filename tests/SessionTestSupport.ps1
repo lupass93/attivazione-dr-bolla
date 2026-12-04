@@ -85,18 +85,27 @@ function Reset-SessionTest {
 function global:Push-OutputBinding { param($Name, $Value); $global:CapturedResponse = $Value }
 & (Get-Module DRCore) {
 function script:Invoke-VMReplication {
+    [CmdletBinding()]
     param($SourceSubscription, $SourceResourceGroup, $SourceVmName, $SessionId, [switch]$PreflightOnly,
         $BackendPoolNameOverride, $LogContainerName, $LogStorageAccountName, $TargetSubscriptionSuffix,
-        $TargetResourceGroupSuffix, $TargetVnetNameSuffix, $TargetVnetRgSuffix, $TargetLbNameSuffix,
-        $TargetLbRgSuffix, $TargetDesNameSuffix, $TargetDesRgSuffix, $TargetAsgNameSuffix, $Criticita, $Acronimo)
+        $TargetResourceGroupSuffix, $TargetTlcRgSuffix, $TargetVnetNameSuffix, $TargetVnetRgSuffix,
+        $TargetLbNameSuffix, $TargetLbRgSuffix, $TargetDesNameSuffix, $TargetDesRgSuffix, $TargetAsgNameSuffix,
+        $TargetVmNameSuffix, $TargetVmRgSuffix = $TargetResourceGroupSuffix, $TargetOsDiskNameSuffix,
+        $TargetDataDiskNameSuffix, $TargetDiskRgSuffix, $TargetNicNameSuffix, $TargetNicRgSuffix,
+        $TargetIpConfigurationNameSuffix, $TargetSubnetNameSuffix, $TargetAsgRgSuffix, $TargetNsgNameSuffix,
+        $TargetNsgRgSuffix, $TargetBackendPoolNameSuffix, $Criticita, $Acronimo)
     $global:CoreCalls.Add(@{
         vm = $SourceVmName; preflight = [bool]$PreflightOnly; sessionId = $SessionId
         criticita = $Criticita; acronimo = $Acronimo
+        tlcSuffix = $TargetTlcRgSuffix; poolSuffix = $TargetBackendPoolNameSuffix
+        nicSuffix = $TargetNicNameSuffix; nicSuffixIsExplicit = $PSBoundParameters.ContainsKey('TargetNicNameSuffix')
     })
     $failure = if ($PreflightOnly) { $SourceVmName -in $global:PreflightFailures } else { $SourceVmName -in $global:ReplicationFailures }
     return [pscustomobject]@{
         SourceSubscriptionId = $SourceSubscription
         TargetSubscriptionId = "$SourceSubscription-dr"
+        TargetVmResourceGroup = "$SourceResourceGroup$TargetVmRgSuffix"
+        TargetVmName = "$SourceVmName$TargetVmNameSuffix"
         Status = $(if ($failure) { 'Failed' } else { 'Succeeded' })
         Error = $(if ($failure) { Protect-DRAuditText ($global:CoreFailureErrors[$SourceVmName] ?? 'Required ASG is missing.') } else { $null })
     }

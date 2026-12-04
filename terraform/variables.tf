@@ -85,7 +85,7 @@ variable "private_endpoints_subnet_prefix" {
 
 variable "target_name_suffix" {
   type        = string
-  description = "Default suffix for DR networking and encryption resources and their groups. Overrides are available for the Disk Encryption Set name, its Resource Group, and the shared suffix for workload and NIC groups."
+  description = "Default suffix for DR networking and encryption resources and their groups when no specific override is supplied."
   default     = "-DR"
 
   validation {
@@ -96,7 +96,7 @@ variable "target_name_suffix" {
 
 variable "target_resource_group_suffix" {
   type        = string
-  description = "Optional suffix for the DR Resource Groups containing virtual machines, managed disks, and replicated network interfaces. Null preserves target_name_suffix."
+  description = "Common suffix for VM and disk Resource Groups. Null inherits target_name_suffix. The NIC uses the TLC suffix when configured; without TLC it retains the legacy workload default."
   default     = null
   nullable    = true
 
@@ -107,6 +107,137 @@ variable "target_resource_group_suffix" {
     )
     error_message = "Provide a nonempty DR Resource Group suffix without leading or trailing whitespace, or omit it to inherit target_name_suffix."
   }
+}
+
+variable "target_vm_name_suffix" {
+  type        = string
+  description = "Suffix appended to the source Azure VM resource name. An empty string preserves the source name."
+  default     = ""
+  nullable    = false
+}
+
+variable "target_vm_rg_suffix" {
+  type        = string
+  description = "Suffix appended to the source VM Resource Group name for the target VM. Null inherits the common workload group suffix."
+  default     = null
+}
+
+variable "target_os_disk_name_suffix" {
+  type        = string
+  description = "Suffix appended to the source operating system disk name. An empty string preserves the source name."
+  default     = ""
+  nullable    = false
+}
+
+variable "target_data_disk_name_suffix" {
+  type        = string
+  description = "Suffix appended to each source data disk name. An empty string preserves the source names."
+  default     = ""
+  nullable    = false
+}
+
+variable "target_disk_rg_suffix" {
+  type        = string
+  description = "Suffix appended to the source VM Resource Group name for all target managed disks. Null inherits the common workload group suffix."
+  default     = null
+}
+
+variable "target_nic_name_suffix" {
+  type        = string
+  description = "Suffix appended to the source network interface name. Null preserves the legacy source VM name plus -nic; an empty string preserves the source interface name."
+  default     = null
+}
+
+variable "target_nic_rg_suffix" {
+  type        = string
+  description = "Suffix appended to the source network interface Resource Group name. Null inherits the TLC suffix when configured, otherwise the common workload group suffix."
+  default     = null
+}
+
+variable "target_ip_configuration_name_suffix" {
+  type        = string
+  description = "Suffix appended to every source network interface IP configuration name. An empty string preserves the source names."
+  default     = ""
+  nullable    = false
+}
+
+variable "target_vnet_name_suffix" {
+  type        = string
+  description = "Suffix appended to the source Virtual Network name. Null inherits target_name_suffix."
+  default     = null
+}
+
+variable "target_tlc_rg_suffix" {
+  type        = string
+  description = "Common suffix for the DR Resource Groups of Microsoft.Network resources (TLC): virtual networks, network interfaces, application and network security groups, and Load Balancers. Null preserves the existing group defaults; an empty string appends nothing."
+  default     = null
+
+  validation {
+    condition     = var.target_tlc_rg_suffix == null ? true : var.target_tlc_rg_suffix == trimspace(var.target_tlc_rg_suffix)
+    error_message = "Use a TLC Resource Group suffix without leading or trailing whitespace, an empty string for no suffix, or omit it to inherit target_name_suffix."
+  }
+}
+
+variable "target_vnet_rg_suffix" {
+  type        = string
+  description = "Suffix appended to the source Virtual Network Resource Group name. Null inherits the TLC suffix if configured, otherwise target_name_suffix. Empty keeps the source group name."
+  default     = null
+  nullable    = true
+
+  validation {
+    condition     = var.target_vnet_rg_suffix == null ? true : var.target_vnet_rg_suffix == trimspace(var.target_vnet_rg_suffix)
+    error_message = "Use a Virtual Network group suffix without leading or trailing whitespace, an empty string for no suffix, or omit it to inherit the TLC suffix."
+  }
+}
+
+variable "target_subnet_name_suffix" {
+  type        = string
+  description = "Suffix appended to the source subnet name when looking it up in the target Virtual Network. An empty string preserves the source name."
+  default     = ""
+  nullable    = false
+}
+
+variable "target_asg_name_suffix" {
+  type        = string
+  description = "Suffix appended to each source Application Security Group name. Null inherits target_name_suffix."
+  default     = null
+}
+
+variable "target_asg_rg_suffix" {
+  type        = string
+  description = "Suffix appended to each source Application Security Group Resource Group name. Null inherits TLC when configured, otherwise the effective VNet group suffix."
+  default     = null
+}
+
+variable "target_nsg_name_suffix" {
+  type        = string
+  description = "Suffix appended to each source Network Security Group name. Null inherits the effective Virtual Network name suffix."
+  default     = null
+}
+
+variable "target_nsg_rg_suffix" {
+  type        = string
+  description = "Suffix appended to each source Network Security Group Resource Group name. Null inherits TLC when configured, otherwise the effective VNet group suffix."
+  default     = null
+}
+
+variable "target_lb_name_suffix" {
+  type        = string
+  description = "Suffix appended to each source Load Balancer name. Null inherits target_name_suffix."
+  default     = null
+}
+
+variable "target_lb_rg_suffix" {
+  type        = string
+  description = "Suffix appended to each source Load Balancer Resource Group name. Null inherits TLC when configured, otherwise target_name_suffix."
+  default     = null
+}
+
+variable "target_backend_pool_name_suffix" {
+  type        = string
+  description = "Suffix appended to each source Load Balancer backend pool name. Empty preserves the source names; an explicit BACKEND_POOL_NAME_OVERRIDE takes precedence where supported."
+  default     = ""
+  nullable    = false
 }
 
 variable "target_des_name_suffix" {

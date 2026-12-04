@@ -40,6 +40,10 @@ data "azurerm_user_assigned_identity" "target" {
   resource_group_name = coalesce(var.target_identity_resource_group_name, var.resource_group_name)
 }
 
+locals {
+  tlc_rg_suffix = var.target_tlc_rg_suffix == null ? var.target_name_suffix : var.target_tlc_rg_suffix
+}
+
 resource "azurerm_virtual_network" "hosting" {
   name                = lookup(var.resource_names, "virtual_network", "${var.function_app_name}-vnet")
   location            = var.location
@@ -193,7 +197,7 @@ resource "azurerm_function_app_flex_consumption" "hosting" {
     }
   }
 
-  app_settings = {
+  app_settings = merge({
     AzureWebJobsStorage__blobServiceUri       = data.azurerm_storage_account.hosting.primary_blob_endpoint
     AzureWebJobsStorage__queueServiceUri      = data.azurerm_storage_account.hosting.primary_queue_endpoint
     AzureWebJobsStorage__tableServiceUri      = data.azurerm_storage_account.hosting.primary_table_endpoint
@@ -219,14 +223,31 @@ resource "azurerm_function_app_flex_consumption" "hosting" {
     SNAPSHOT_NAME_PREFIX                      = "snap-"
     TARGET_SUBSCRIPTION_SUFFIX                = var.target_subscription_suffix
     TARGET_RESOURCE_GROUP_SUFFIX              = var.target_resource_group_suffix == null ? var.target_name_suffix : var.target_resource_group_suffix
-    TARGET_VNET_NAME_SUFFIX                   = var.target_name_suffix
-    TARGET_VNET_RG_SUFFIX                     = var.target_name_suffix
-    TARGET_LB_NAME_SUFFIX                     = var.target_name_suffix
-    TARGET_LB_RG_SUFFIX                       = var.target_name_suffix
+    TARGET_VNET_NAME_SUFFIX                   = var.target_vnet_name_suffix == null ? var.target_name_suffix : var.target_vnet_name_suffix
+    TARGET_VNET_RG_SUFFIX                     = var.target_vnet_rg_suffix == null ? local.tlc_rg_suffix : var.target_vnet_rg_suffix
+    TARGET_LB_NAME_SUFFIX                     = var.target_lb_name_suffix == null ? var.target_name_suffix : var.target_lb_name_suffix
+    TARGET_LB_RG_SUFFIX                       = var.target_lb_rg_suffix == null ? local.tlc_rg_suffix : var.target_lb_rg_suffix
     TARGET_DES_NAME_SUFFIX                    = var.target_des_name_suffix == null ? var.target_name_suffix : var.target_des_name_suffix
     TARGET_DES_RG_SUFFIX                      = var.target_des_rg_suffix == null ? var.target_name_suffix : var.target_des_rg_suffix
-    TARGET_ASG_NAME_SUFFIX                    = var.target_name_suffix
-  }
+    TARGET_ASG_NAME_SUFFIX                    = var.target_asg_name_suffix == null ? var.target_name_suffix : var.target_asg_name_suffix
+    TARGET_VM_NAME_SUFFIX                     = var.target_vm_name_suffix
+    TARGET_OS_DISK_NAME_SUFFIX                = var.target_os_disk_name_suffix
+    TARGET_DATA_DISK_NAME_SUFFIX              = var.target_data_disk_name_suffix
+    TARGET_IP_CONFIGURATION_NAME_SUFFIX       = var.target_ip_configuration_name_suffix
+    TARGET_SUBNET_NAME_SUFFIX                 = var.target_subnet_name_suffix
+    TARGET_BACKEND_POOL_NAME_SUFFIX           = var.target_backend_pool_name_suffix
+    }, {
+    for setting, suffix in {
+      TARGET_TLC_RG_SUFFIX   = var.target_tlc_rg_suffix
+      TARGET_VM_RG_SUFFIX    = var.target_vm_rg_suffix
+      TARGET_DISK_RG_SUFFIX  = var.target_disk_rg_suffix
+      TARGET_NIC_NAME_SUFFIX = var.target_nic_name_suffix
+      TARGET_NIC_RG_SUFFIX   = var.target_nic_rg_suffix
+      TARGET_ASG_RG_SUFFIX   = var.target_asg_rg_suffix
+      TARGET_NSG_NAME_SUFFIX = var.target_nsg_name_suffix
+      TARGET_NSG_RG_SUFFIX   = var.target_nsg_rg_suffix
+    } : setting => suffix if suffix != null
+  })
 
   depends_on = [azurerm_private_endpoint.storage, azurerm_private_dns_zone_virtual_network_link.storage]
 }

@@ -10,12 +10,32 @@ integration_subnet_prefix       = "10.80.0.0/27"
 private_endpoints_subnet_prefix = "10.80.0.32/27"
 target_subscription_suffix     = "-DR"
 target_name_suffix             = "-DR"
-# Uncomment only to override the suffix for the workload and NIC Resource Groups.
+# Common infrastructure group suffix for VMs and disks.
 # target_resource_group_suffix = "-RECOVERY"
-# Uncomment to override only the target Disk Encryption Set name suffix. Use "" for no suffix.
-# target_des_name_suffix = "-BOLLA"
-# Uncomment to override only the target Disk Encryption Set Resource Group suffix. Use "" to keep the source group name in DR.
-# target_des_rg_suffix = ""
+# Common TLC group suffix for Microsoft.Network resources, including the Load Balancer and NIC.
+# target_tlc_rg_suffix = "dr"
+
+# Optional resource-specific suffixes. They are appended literally, and "" appends nothing.
+# target_vm_name_suffix               = "-VM"
+# target_vm_rg_suffix                 = "-COMPUTE"
+# target_os_disk_name_suffix          = "-OS"
+# target_data_disk_name_suffix        = "-DATA"
+# target_disk_rg_suffix               = "-DISKS"
+# target_nic_name_suffix              = "-NIC"
+# target_nic_rg_suffix                = "-ADAPTERS"
+# target_ip_configuration_name_suffix = "-IP"
+# target_vnet_name_suffix             = "dr"
+# target_vnet_rg_suffix               = "dr"
+# target_subnet_name_suffix           = "dr"
+# target_asg_name_suffix              = "dr"
+# target_asg_rg_suffix                = "-APPS"
+# target_nsg_name_suffix              = "-FILTER"
+# target_nsg_rg_suffix                = "-SECURITY"
+# target_lb_name_suffix               = "dr"
+# target_lb_rg_suffix                 = "-TRAFFIC"
+# target_backend_pool_name_suffix     = "-POOL"
+# target_des_name_suffix              = "-BOLLA"
+# target_des_rg_suffix                = ""
 
 tags = {
   acronimo = "DRCR0"

@@ -1,7 +1,13 @@
 . (Join-Path $PSScriptRoot 'SessionTestSupport.ps1')
 $id = '22222222-2222-4222-8222-222222222222'
+$env:TARGET_TLC_RG_SUFFIX = 'dr'
+$env:TARGET_BACKEND_POOL_NAME_SUFFIX = '-POOL'
+$env:TARGET_NIC_NAME_SUFFIX = ''
 Set-TestCsv "Criticita,Acronimo,SourceSubscription,SourceResourceGroup,SourceVmName`nSistemico (2h),APP01,source-a,rg-web,vm-one`nSistemico (2h),APP02,source-b,rg-web,vm-two"
 Invoke-TestSubmission @{ sessionId = $id; csvBlobPath = 'vms.csv' } | Out-Null
+$env:TARGET_TLC_RG_SUFFIX = '-next'
+$env:TARGET_BACKEND_POOL_NAME_SUFFIX = '-changed'
+Remove-Item Env:TARGET_NIC_NAME_SUFFIX
 Set-TestCsv "Criticita,Acronimo,SourceSubscription,SourceResourceGroup,SourceVmName`nSistemico (2h),APP01,source-a,rg-web,vm-changed"
 Invoke-TestWorker $id
 $state = (Get-DRSessionState $global:TestClient $id).Value
@@ -9,6 +15,9 @@ Assert-Test ($state.status -eq 'SUCCEEDED' -and $state.results.Count -eq 2) 'The
 Assert-Test ($global:CoreCalls.Count -eq 4) 'Both preflights must precede both replications.'
 Assert-Test ($global:CoreCalls[0].preflight -and $global:CoreCalls[1].preflight -and -not $global:CoreCalls[2].preflight) 'No workload must be created before every preflight passes.'
 Assert-Test (@($global:CoreCalls | Where-Object sessionId -ne $id).Count -eq 0) 'All core calls must preserve the client sessionId.'
+Assert-Test (@($global:CoreCalls | Where-Object {
+    $_.tlcSuffix -ne 'dr' -or $_.poolSuffix -ne '-POOL' -or -not $_.nicSuffixIsExplicit -or $_.nicSuffix -cne ''
+}).Count -eq 0) 'Preflight and replica must use the persisted naming settings, including an explicit empty suffix, instead of current app settings.'
 Invoke-TestWorker $id 'duplicate-message'
 Assert-Test ($global:CoreCalls.Count -eq 4) 'A terminal session must not execute twice.'
 

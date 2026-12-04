@@ -96,7 +96,7 @@ try {
         $results[$index].status = if ($check.Status -eq 'Succeeded') { 'PREFLIGHT_PASSED' } else { 'FAILED' }
         $results[$index].error = $check.Error
         if ($check.Status -eq 'Succeeded') {
-            $targetKey = "$($check.TargetSubscriptionId)/$($row.SourceResourceGroup)$($arguments.TargetResourceGroupSuffix)/$($row.SourceVmName)"
+            $targetKey = "$($check.TargetSubscriptionId)/$($check.TargetVmResourceGroup)/$($check.TargetVmName)"
             if (-not $targets.Add($targetKey)) {
                 $results[$index].status = 'FAILED'
                 $results[$index].error = 'Multiple CSV rows resolve to the same target VM.'

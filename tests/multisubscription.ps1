@@ -77,6 +77,12 @@ function global:Get-AzSubscription {
     param($TenantId, $DefaultProfile)
     if ($DefaultProfile.Account.Id -eq 'identity-target') { @($targetA, $targetB) } else { @($sourceA, $sourceB) }
 }
+function global:Set-AzContext { param($Context, $Scope); $Context }
+function global:Get-AzVM {
+    [CmdletBinding()]
+    param($ResourceGroupName, $Name, $DefaultProfile)
+    throw 'Test stops at source VM discovery.'
+}
 function global:New-AzStorageContext { param($StorageAccountName, [switch]$UseConnectedAccount); [pscustomobject]@{ Name = $StorageAccountName } }
 function global:Get-AzStorageBlobContent {
     param($Container, $Blob, $Destination, $Context, [switch]$Force)
@@ -106,30 +112,15 @@ try {
     $env:CSV_STORAGE_CONNECTION__blobServiceUri = 'https://mockstorage.blob.core.windows.net/'
     $env:SOURCE_IDENTITY_CLIENT_ID = 'identity-source'
     $env:TARGET_IDENTITY_CLIENT_ID = 'identity-target'
-    $tokens = $null
-    $parseErrors = $null
-    $coreSyntax = [System.Management.Automation.Language.Parser]::ParseFile(
-        (Join-Path $root 'function-app/Modules/DRCore/DRCore.psm1'), [ref]$tokens, [ref]$parseErrors)
-    $initialization = $coreSyntax.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.TryStatementAst] -and $node.Body.Extent.Text.Contains('$sourceLogin =')
-    }, $true) | Select-Object -First 1
-    $statements = [System.Collections.Generic.List[string]]::new()
-    foreach ($statement in $initialization.Body.Statements) {
-        $statements.Add($statement.Extent.Text)
-        if ($statement.Extent.Text.Contains('Source sub:')) { break }
-    }
-    if (-not $statements[$statements.Count - 1].Contains('Source sub:')) { throw 'Initialization boundary not found.' }
     $module = Get-Module DRCore
     foreach ($source in @($sourceA, $sourceB)) {
+        Initialize-DRAudit -FunctionName 'SubscriptionRoutingTest'
+        $attempt = Invoke-VMReplication -SourceSubscription $source.Id -SourceResourceGroup 'rg-web' `
+            -SourceVmName 'vm-web' -TargetSubscriptionSuffix '-DR' -PreflightOnly -SessionId ([guid]::NewGuid())
+        if ($attempt.Error -notlike '*Test stops at source VM discovery*') {
+            throw "Test did not reach source VM discovery: $($attempt.Error)"
+        }
         $resolved = & $module {
-            param($SourceSubscription, $Statements)
-            $SourceResourceGroup = 'rg-web'
-            $SourceVmName = 'vm-web'
-            $LogStorageAccountName = 'mockstorage'
-            $effSubSuffix = '-DR'
-            $result = [ordered]@{}
-            foreach ($statement in $Statements) { Invoke-Expression $statement | Out-Null }
             [pscustomobject]@{
                 SourceId = $script:SourceContext.Subscription.Id
                 TargetId = $script:TargetContext.Subscription.Id
@@ -137,7 +128,7 @@ try {
                 TargetIdentity = $script:TargetContext.Account.Id
                 Prefix = $script:LogPrefix
             }
-        } $source.Id $statements
+        }
         $expectedTargetId = if ($source.Id -eq $sourceA.Id) { $targetA.Id } else { $targetB.Id }
         if ($resolved.SourceId -ne $source.Id -or $resolved.TargetId -ne $expectedTargetId -or
             $resolved.SourceIdentity -ne 'identity-source' -or $resolved.TargetIdentity -ne 'identity-target' -or

@@ -298,15 +298,30 @@ function Get-DRReplicationSettings {
     foreach ($entry in @{
         TargetSubscriptionSuffix = 'TARGET_SUBSCRIPTION_SUFFIX'
         TargetResourceGroupSuffix = 'TARGET_RESOURCE_GROUP_SUFFIX'
+        TargetTlcRgSuffix = 'TARGET_TLC_RG_SUFFIX'
+        TargetVmNameSuffix = 'TARGET_VM_NAME_SUFFIX'
+        TargetVmRgSuffix = 'TARGET_VM_RG_SUFFIX'
+        TargetOsDiskNameSuffix = 'TARGET_OS_DISK_NAME_SUFFIX'
+        TargetDataDiskNameSuffix = 'TARGET_DATA_DISK_NAME_SUFFIX'
+        TargetDiskRgSuffix = 'TARGET_DISK_RG_SUFFIX'
+        TargetNicNameSuffix = 'TARGET_NIC_NAME_SUFFIX'
+        TargetNicRgSuffix = 'TARGET_NIC_RG_SUFFIX'
+        TargetIpConfigurationNameSuffix = 'TARGET_IP_CONFIGURATION_NAME_SUFFIX'
         TargetVnetNameSuffix = 'TARGET_VNET_NAME_SUFFIX'
         TargetVnetRgSuffix = 'TARGET_VNET_RG_SUFFIX'
+        TargetSubnetNameSuffix = 'TARGET_SUBNET_NAME_SUFFIX'
         TargetLbNameSuffix = 'TARGET_LB_NAME_SUFFIX'
         TargetLbRgSuffix = 'TARGET_LB_RG_SUFFIX'
+        TargetBackendPoolNameSuffix = 'TARGET_BACKEND_POOL_NAME_SUFFIX'
         TargetDesNameSuffix = 'TARGET_DES_NAME_SUFFIX'
         TargetDesRgSuffix = 'TARGET_DES_RG_SUFFIX'
         TargetAsgNameSuffix = 'TARGET_ASG_NAME_SUFFIX'
+        TargetAsgRgSuffix = 'TARGET_ASG_RG_SUFFIX'
+        TargetNsgNameSuffix = 'TARGET_NSG_NAME_SUFFIX'
+        TargetNsgRgSuffix = 'TARGET_NSG_RG_SUFFIX'
     }.GetEnumerator()) {
-        $settings[$entry.Key] = [string][Environment]::GetEnvironmentVariable($entry.Value)
+        $value = [Environment]::GetEnvironmentVariable($entry.Value)
+        if ($null -ne $value) { $settings[$entry.Key] = $value }
     }
     return $settings
 }
