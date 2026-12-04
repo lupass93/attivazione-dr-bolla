@@ -87,6 +87,41 @@ run "async_storage_and_identity_are_private" {
   }
 }
 
+run "common_tags_reach_all_taggable_resources" {
+  command = plan
+
+  variables {
+    tags = {
+      acronimo = "DRCR0"
+      ambiente = "test"
+    }
+  }
+
+  assert {
+    condition = alltrue([
+      azurerm_virtual_network.hosting.tags == var.tags,
+      azurerm_log_analytics_workspace.hosting.tags == var.tags,
+      azurerm_application_insights.hosting.tags == var.tags,
+      azurerm_service_plan.hosting.tags == var.tags,
+      azurerm_function_app_flex_consumption.hosting.tags == var.tags,
+      azurerm_private_dns_zone.function.tags == var.tags,
+      azurerm_private_dns_zone_virtual_network_link.function.tags == var.tags,
+      azurerm_private_endpoint.function.tags == var.tags,
+    ])
+    error_message = "All taggable Function App, networking and monitoring resources must receive the full tags map."
+  }
+
+  assert {
+    condition = alltrue([
+      for service in ["blob", "queue", "table"] :
+      azurerm_private_dns_zone.storage[service].tags == var.tags &&
+      azurerm_private_dns_zone_virtual_network_link.storage[service].tags == var.tags &&
+      azurerm_private_endpoint.storage[service].tags == var.tags
+    ])
+    error_message = "Every Blob, Queue and Table private endpoint, zone and link must receive the full tags map."
+  }
+}
+
 run "public_storage_is_rejected" {
   command = plan
 

@@ -496,6 +496,8 @@ az login
 
 Compilare il file locale con subscription di hosting, gruppo, storage, identita, nome Function, regione e prefissi di rete non sovrapposti. Se storage o identita sono in altri gruppi, usare gli input `*_resource_group_name` corrispondenti. Non pubblicare valori reali, stato o piani Terraform.
 
+La mappa `tags` nel [file di esempio dei valori Terraform](terraform/terraform.tfvars.example) include `acronimo = "DRCR0"`. Personalizzare la mappa nel file dei valori del deployment: Terraform passa tutti i tag alla Function App, al piano di hosting, alle risorse di monitoraggio, alla Virtual Network, alle zone Private DNS e ai relativi link, e ai Private Endpoint. Subnet, container Blob, code Storage e impostazioni diagnostiche non espongono l'argomento `tags` in AzureRM. I prerequisiti esistenti, letti ma non gestiti dal modulo, e le risorse create dalla Function in fase di replica non vengono modificati. Se la mappa non viene fornita, il modulo non assegna tag.
+
 ```powershell
 terraform -chdir=terraform init
 terraform -chdir=terraform validate

@@ -45,6 +45,7 @@ resource "azurerm_virtual_network" "hosting" {
   location            = var.location
   resource_group_name = data.azurerm_resource_group.hosting.name
   address_space       = var.vnet_address_space
+  tags                = var.tags
 }
 
 resource "azurerm_subnet" "integration" {
@@ -73,6 +74,7 @@ resource "azurerm_private_dns_zone" "storage" {
   for_each            = toset(["blob", "queue", "table"])
   name                = lookup(var.resource_names, "storage_private_dns_zone_${each.key}", "privatelink.${each.key}.core.windows.net")
   resource_group_name = data.azurerm_resource_group.hosting.name
+  tags                = var.tags
 }
 
 resource "azurerm_private_dns_zone_virtual_network_link" "storage" {
@@ -80,6 +82,7 @@ resource "azurerm_private_dns_zone_virtual_network_link" "storage" {
   name                = lookup(var.resource_names, "storage_private_dns_link_${each.key}", "hosting-network")
   private_dns_zone_id = each.value.id
   virtual_network_id  = azurerm_virtual_network.hosting.id
+  tags                = var.tags
 }
 
 resource "azurerm_private_endpoint" "storage" {
@@ -88,6 +91,7 @@ resource "azurerm_private_endpoint" "storage" {
   location            = var.location
   resource_group_name = data.azurerm_resource_group.hosting.name
   subnet_id           = azurerm_subnet.private_endpoints.id
+  tags                = var.tags
 
   private_service_connection {
     name                           = lookup(var.resource_names, "storage_private_service_connection_${each.key}", "storage-${each.key}")
@@ -130,6 +134,7 @@ resource "azurerm_log_analytics_workspace" "hosting" {
   resource_group_name = data.azurerm_resource_group.hosting.name
   sku                 = "PerGB2018"
   retention_in_days   = var.log_retention_days
+  tags                = var.tags
 }
 
 resource "azurerm_application_insights" "hosting" {
@@ -139,6 +144,7 @@ resource "azurerm_application_insights" "hosting" {
   application_type             = "web"
   workspace_id                 = azurerm_log_analytics_workspace.hosting.id
   local_authentication_enabled = false
+  tags                         = var.tags
 }
 
 resource "azurerm_service_plan" "hosting" {
@@ -147,6 +153,7 @@ resource "azurerm_service_plan" "hosting" {
   resource_group_name = data.azurerm_resource_group.hosting.name
   os_type             = "Linux"
   sku_name            = "FC1"
+  tags                = var.tags
 }
 
 resource "azurerm_function_app_flex_consumption" "hosting" {
@@ -154,6 +161,7 @@ resource "azurerm_function_app_flex_consumption" "hosting" {
   location            = var.location
   resource_group_name = data.azurerm_resource_group.hosting.name
   service_plan_id     = azurerm_service_plan.hosting.id
+  tags                = var.tags
 
   storage_container_type                         = "blobContainer"
   storage_container_endpoint                     = "${data.azurerm_storage_account.hosting.primary_blob_endpoint}${azurerm_storage_container.application["app-package"].name}"
@@ -226,12 +234,14 @@ resource "azurerm_function_app_flex_consumption" "hosting" {
 resource "azurerm_private_dns_zone" "function" {
   name                = lookup(var.resource_names, "function_private_dns_zone", "privatelink.azurewebsites.net")
   resource_group_name = data.azurerm_resource_group.hosting.name
+  tags                = var.tags
 }
 
 resource "azurerm_private_dns_zone_virtual_network_link" "function" {
   name                = lookup(var.resource_names, "function_private_dns_link", "hosting-network")
   private_dns_zone_id = azurerm_private_dns_zone.function.id
   virtual_network_id  = azurerm_virtual_network.hosting.id
+  tags                = var.tags
 }
 
 resource "azurerm_private_endpoint" "function" {
@@ -239,6 +249,7 @@ resource "azurerm_private_endpoint" "function" {
   location            = var.location
   resource_group_name = data.azurerm_resource_group.hosting.name
   subnet_id           = azurerm_subnet.private_endpoints.id
+  tags                = var.tags
 
   private_service_connection {
     name                           = lookup(var.resource_names, "function_private_service_connection", "function")

@@ -17,6 +17,10 @@ target_name_suffix             = "-DR"
 # Uncomment to override only the target Disk Encryption Set Resource Group suffix. Use "" to keep the source group name in DR.
 # target_des_rg_suffix = ""
 
+tags = {
+  acronimo = "DRCR0"
+}
+
 resource_names = {
 	virtual_network                         = "vnet-client-functions"
 	integration_subnet                      = "snet-client-functions"

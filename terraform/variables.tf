@@ -172,6 +172,13 @@ variable "log_retention_days" {
   default     = 30
 }
 
+variable "tags" {
+  type        = map(string)
+  description = "Common Azure tags to apply to every taggable resource managed by this Terraform module."
+  default     = {}
+  nullable    = false
+}
+
 variable "resource_names" {
   type        = map(string)
   description = "Customer-specific resource and child-resource names. Omitted keys preserve existing defaults; private DNS zone names must retain Azure public-cloud service names."
